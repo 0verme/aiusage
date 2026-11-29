@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { calculateCost, canonicalizeModel, PRICING_VERSION, type IngestBreakdown, type PricingCatalog } from '@aiusage/shared';
 import { scanDates } from './scan.js';
-import { discoverAntigravityDbDates } from './scanners/antigravity.js';
+import { discoverAntigravityDbDates, discoverAntigravityRoots } from './scanners/antigravity.js';
 import { parseTs, dateKey, fileModifiedTs } from './scanners/utils.js';
 import { collectCodexSessionFiles, getCodexBaseDir, readCodexSessionLines } from './scanners/codex.js';
 import { resolveKimiCodeHome } from './scanners/kimi.js';
@@ -473,8 +473,10 @@ async function discoverAntigravityDates(dates: Set<string>): Promise<void> {
 
   const brainFiles: string[] = [];
   const browserFiles: string[] = [];
-  await walkForFiles(join(home, '.gemini', 'antigravity', 'brain'), '.json', brainFiles);
-  await walkForFiles(join(home, '.gemini', 'antigravity', 'browser_recordings'), '.json', browserFiles);
+  for (const root of await discoverAntigravityRoots(undefined, home)) {
+    await walkForFiles(join(root, 'brain'), '.json', brainFiles);
+    await walkForFiles(join(root, 'browser_recordings'), '.json', browserFiles);
+  }
 
   for (const filePath of brainFiles) {
     if (basename(filePath) !== 'task.md.metadata.json') continue;

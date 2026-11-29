@@ -1,4 +1,4 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, realpath } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { IngestBreakdown } from '@aiusage/shared';
@@ -9,7 +9,7 @@ import {
   initDateMap,
   accumulate,
   finalize,
-  emptyResult,
+  inferProviderFromModel,
   resolveProjectFields,
   scannerModelFields,
 } from './utils.js';
@@ -26,12 +26,13 @@ import {
 /**
  * Antigravity scanner。
  *
- * 真实 usage 只存在于 SQLite conversation DB：
+ * 真实 usage 存在于 SQLite conversation DB（覆盖标准目录及 T3 Code 托管目录）：
  *
  *   ~/.gemini/antigravity/conversations/<session-uuid>.db → gen_metadata.data
+ *   ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/conversations/<session-uuid>.db
  *
- * 每一行 `data` 是一条 generation 级 protobuf，包含原始 model id、input /
- * cache-read / output / thinking token，以及跨 DB 稳定的 responseId。
+ * 每一行 `data` 是一条 generation 级 protobuf，包含原始 model id、数字 model enum、
+ * input / cache-write / cache-read / output / thinking token，以及跨 DB 稳定的 responseId。
  *
  * `brain/**` 下的 transcript 只有 created_at / step_index 与文本内容，没有任何
  * token / usage / model 字段，因此这里不做任何基于文本长度的估算：拿不到真实
@@ -56,7 +57,7 @@ const MAX_CHAT_MODEL_BYTES = 64 * 1024;
  */
 const MIN_EPOCH_MS = 1e12;
 
-// ── protobuf 字段号（本机 Antigravity，SQLite user_version = 1 实测）──
+// ── protobuf 字段号（Antigravity / T3 Code antigravity-acp 实测对齐）──
 
 /** GeneratorMetadata.chatModel */
 const GEN_CHAT_MODEL = 1;
@@ -69,19 +70,84 @@ const CHAT_MODEL_ID = 19;
 const CHAT_LABELS = 20;
 
 /**
- * Usage 数值字段。
- *
- * 注意两个刻意不映射的字段：
- * - field 3 恒等于 field 9 + field 10（output + thinking，1832/1832 验证通过），
- *   是派生总量而不是独立分类，相加会重复计数。
- * - field 6 实测恒为 24，语义未确认，不做猜测。
+ * Usage 数值字段（与 T3 Code antigravityUsageReader.ts 及实机 DB 核对）：
+ * - field 1: 数字 modelId（不是 token 数，缺字符串 model 名时查 ANTIGRAVITY_MODEL_IDS）
+ * - field 2: input tokens（fresh input）
+ * - field 3: total output tokens（visible output + reasoning）
+ * - field 4: cache write tokens
+ * - field 5: cache read tokens
+ * - field 9: reasoning / thinking output tokens
+ * - field 10: visible output tokens
+ * - field 11: responseId
  */
-const USAGE_SYSTEM_PROMPT_INPUT = 1;
+const USAGE_MODEL_ID = 1;
 const USAGE_FRESH_INPUT = 2;
+const USAGE_TOTAL_OUTPUT = 3;
+const USAGE_CACHE_WRITE_INPUT = 4;
 const USAGE_CACHE_READ_INPUT = 5;
-const USAGE_OUTPUT = 9;
-const USAGE_THINKING_OUTPUT = 10;
+const USAGE_THINKING_OUTPUT = 9;
+const USAGE_VISIBLE_OUTPUT = 10;
 const USAGE_RESPONSE_ID = 11;
+
+/**
+ * 当记录省略字符串 model 名时，用于将 Usage.field 1 的数字模型 ID 映射回标准模型名。
+ * 参考上游 imetn/aiusage 与 T3 Code antigravityUsageReader.ts，并补充实机观测 ID。
+ */
+export const ANTIGRAVITY_MODEL_IDS: Readonly<Record<number, string>> = {
+  246: 'gemini-2.5-pro',
+  312: 'gemini-2.5-flash',
+  313: 'gemini-2.5-flash-thinking',
+  329: 'gemini-2.5-flash-thinking',
+  330: 'gemini-2.5-flash-lite',
+  281: 'claude-sonnet-4',
+  282: 'claude-sonnet-4',
+  290: 'claude-opus-4',
+  291: 'claude-opus-4',
+  333: 'claude-sonnet-4-5',
+  334: 'claude-sonnet-4-5',
+  340: 'claude-haiku-4-5',
+  341: 'claude-haiku-4-5',
+  342: 'gpt-oss-120b-medium',
+  1016: 'gemini-3.1-pro',
+  1018: 'gemini-3-flash-preview',
+  1020: 'gemini-3.5-flash-medium',
+  1021: 'gemini-3.1-flash-image',
+  1026: 'claude-opus-4-6',
+  1035: 'claude-sonnet-4-6',
+  1036: 'gemini-3.1-pro',
+  1037: 'gemini-3.1-pro',
+  1047: 'gemini-3-flash-preview',
+  1050: 'gemini-3.1-flash-lite',
+  1071: 'gemini-3.6-flash-high',
+  1072: 'gemini-3.6-flash-medium',
+  1073: 'gemini-3.6-flash-low',
+  1084: 'gemini-3-flash-preview',
+  1132: 'gemini-3.5-flash-high',
+  1133: 'gemini-3.5-flash-high',
+  1187: 'gemini-3.5-flash-extra-low',
+  1196: 'gemini-3.6-flash',
+  1266: 'gemini-3.6-flash',
+  1298: 'gemini-3.7-flash-high',
+  1299: 'gemini-3.7-flash-medium',
+  1300: 'gemini-3.7-flash-low',
+  1301: 'gemini-3.7-flash-tiered',
+  1318: 'gemini-3.8-flash-high',
+  1319: 'gemini-3.8-flash-medium',
+  1320: 'gemini-3.8-flash-low',
+  1322: 'gemini-3.8-flash-tiered',
+  1401: 'claude-opus-5-5-medium',
+  1402: 'claude-opus-5-5',
+  1403: 'claude-sonnet-5-5-low',
+  1404: 'claude-sonnet-5-5-medium',
+  1417: 'gemini-4-argon',
+  1418: 'gemini-4-argon',
+  1419: 'gemini-4-argon',
+  1532: 'gemini-4-neon-high',
+  1533: 'gemini-4-neon',
+  1534: 'gemini-4-neon-low',
+  1535: 'gemini-4-neon-xhigh',
+  1537: 'gemini-pro-orchestrator-neon',
+};
 
 /** ChatModel.labels 中记录面列名的键。 */
 const LABEL_MODEL_ENUM = 'model_enum';
@@ -136,93 +202,166 @@ interface AntigravityArtifactMetadata {
   updatedAt?: string;
 }
 
+/**
+ * 发现本地所有 Antigravity 数据根目录：
+ * - 显式传入 `baseDir` 时仅扫描该目录
+ * - 否则读取 `ANTIGRAVITY_DATA_DIR`（逗号分隔）或默认目录（`~/.gemini/antigravity*`、`~/.config/antigravity`）
+ * - 同时自动发现 T3 Code 托管的 Antigravity 目录：`~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp`
+ */
+export async function discoverAntigravityRoots(
+  baseDir?: string,
+  homeDir = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string[]> {
+  if (baseDir) return [baseDir];
+
+  const configured = env.ANTIGRAVITY_DATA_DIR
+    ?.split(',')
+    .map(v => v.trim())
+    .filter(Boolean) ?? [];
+
+  const candidates = configured.length > 0
+    ? [...configured]
+    : [
+        ...['antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-backup']
+          .map(name => join(homeDir, '.gemini', name)),
+        join(homeDir, '.config', 'antigravity'),
+      ];
+
+  const t3ProvidersDir = join(homeDir, '.t3', 'userdata', 'providers', 'antigravity');
+  try {
+    const providerEntries = (await readdir(t3ProvidersDir, { withFileTypes: true }))
+      .filter(entry => entry.isDirectory() || entry.isSymbolicLink())
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of providerEntries) {
+      candidates.push(join(t3ProvidersDir, entry.name, 'antigravity-acp'));
+    }
+  } catch {
+    // 未安装 T3 Code 或无 Antigravity provider 目录时跳过。
+  }
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const candidate of candidates) {
+    let canonical = candidate;
+    try {
+      canonical = await realpath(candidate);
+    } catch {
+      // 不存在的目录稍后会被静默跳过，这里按原路径去重。
+    }
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    unique.push(candidate);
+  }
+  return unique;
+}
+
+function resolveChannel(root: string): 'cli' | 'ide' {
+  const normalized = root.replace(/[\\/]+$/, '');
+  return normalized.endsWith('antigravity-cli') || normalized.endsWith('antigravity-acp')
+    ? 'cli'
+    : 'ide';
+}
+
 export async function scanAntigravityDates(
   targetDates: string[],
   baseDir?: string,
+  projectAliases?: Record<string, string>,
 ): Promise<Map<string, IngestBreakdown[]>> {
   const dates = new Set(targetDates);
-  const dir = baseDir ?? join(homedir(), '.gemini', 'antigravity');
   const grouped = initDateMap(dates);
+  if (dates.size === 0) return finalize(grouped);
+
+  const roots = await discoverAntigravityRoots(baseDir);
   const sessionsByBreakdown = new Map<string, Set<string>>();
   /** 已经处理过的 generation 身份，避免同一 responseId 被多个 DB 重复统计。 */
   const seenIdentities = new Set<string>();
   /** 已经产出真实 usage 的 session，不再计入旧 activity 计数。 */
   const sessionsWithUsage = new Set<string>();
 
-  for (const dbPath of await listConversationDatabases(join(dir, CONVERSATIONS_DIR))) {
-    const sessionId = basename(dbPath, '.db');
-    const generations = await readGenerations(dbPath);
-    if (generations.length === 0) continue;
+  for (const dir of roots) {
+    const channel = resolveChannel(dir);
 
-    // DB 里已经有真实 usage：这个 session 不再走旧 activity 路径，避免同一个 session
-    // 同时被算成 generation 和 activity。
-    sessionsWithUsage.add(sessionId);
+    for (const dbPath of await listConversationDatabases(join(dir, CONVERSATIONS_DIR))) {
+      const sessionId = basename(dbPath, '.db');
+      const generations = await readGenerations(dbPath);
+      if (generations.length === 0) continue;
 
-    const session = await readSessionInfo(dbPath);
-    const timestamp = session.createdAt ?? await fileModifiedTs(dbPath);
-    if (!timestamp) continue;
+      // DB 里已经有真实 usage：这个 session 不再走旧 activity 路径，避免同一个 session
+      // 同时被算成 generation 和 activity。
+      sessionsWithUsage.add(sessionId);
 
-    const usageDate = dateKey(timestamp);
-    const dayMap = grouped.get(usageDate);
-    if (!dayMap) continue;
+      const session = await readSessionInfo(dbPath);
+      const timestamp = session.createdAt ?? await fileModifiedTs(dbPath);
+      if (!timestamp) continue;
 
-    const projectFields = session.workspace === 'unknown'
-      ? { project: 'unknown', projectDisplay: 'unknown', projectAlias: undefined }
-      : resolveProjectFields(session.workspace);
+      const usageDate = dateKey(timestamp);
+      const dayMap = grouped.get(usageDate);
+      if (!dayMap) continue;
 
-    for (const generation of generations) {
-      const identity = generation.responseId
-        ? `response:${generation.responseId}`
-        : `row:${sessionId}#${generation.rowIndex}`;
-      if (seenIdentities.has(identity)) continue;
-      seenIdentities.add(identity);
+      const projectFields = session.workspace === 'unknown'
+        ? { project: 'unknown', projectDisplay: 'unknown', projectAlias: undefined }
+        : resolveProjectFields(session.workspace, projectAliases);
 
-      const modelFields = scannerModelFields(generation.model);
-      const breakdownKey = `${modelFields.model}|${projectFields.project}`;
+      for (const generation of generations) {
+        const identity = generation.responseId
+          ? `response:${generation.responseId}`
+          : `row:${sessionId}#${generation.rowIndex}`;
+        if (seenIdentities.has(identity)) continue;
+        seenIdentities.add(identity);
 
-      accumulate(
-        dayMap,
-        breakdownKey,
-        {
-          provider: 'google',
-          product: 'antigravity',
-          channel: 'ide',
-          ...modelFields,
-          project: projectFields.project,
-          projectDisplay: projectFields.projectDisplay,
-          projectAlias: projectFields.projectAlias,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          cacheWriteTokens: 0,
-          outputTokens: 0,
-          reasoningOutputTokens: 0,
-        },
-        generation.tokens,
-      );
+        const modelFields = scannerModelFields(generation.model);
+        const provider = inferProviderFromModel(modelFields.model, 'google');
+        const breakdownKey = `${provider}|${channel}|${modelFields.model}|${projectFields.project}`;
 
-      addSession(sessionsByBreakdown, usageDate, breakdownKey, sessionId);
+        accumulate(
+          dayMap,
+          breakdownKey,
+          {
+            provider,
+            product: 'antigravity',
+            channel,
+            ...modelFields,
+            project: projectFields.project,
+            projectDisplay: projectFields.projectDisplay,
+            projectAlias: projectFields.projectAlias,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            reasoningOutputTokens: 0,
+          },
+          generation.tokens,
+        );
+
+        addSession(sessionsByBreakdown, usageDate, breakdownKey, sessionId);
+      }
     }
   }
 
-  await collectLegacyActivity(dir, grouped, sessionsByBreakdown, sessionsWithUsage);
+  for (const dir of roots) {
+    await collectLegacyActivity(dir, resolveChannel(dir), grouped, sessionsByBreakdown, sessionsWithUsage);
+  }
   applySessionCounts(grouped, sessionsByBreakdown);
 
   return finalize(grouped);
 }
 
 /**
- * 日期发现：遍历 conversations/*.db，读取每个 session 的创建日期。
+ * 日期发现：遍历所有 Antigravity 根目录的 conversations/*.db，读取每个 session 的创建日期。
  * antigravity 的 usage 归属 session createdAt，brain/browser 的 JSON 布局
  * 随 Antigravity 版本变化，不能作为唯一日期来源。
  */
 export async function discoverAntigravityDbDates(baseDir?: string): Promise<Set<string>> {
-  const dir = baseDir ?? join(homedir(), '.gemini', 'antigravity');
+  const roots = await discoverAntigravityRoots(baseDir);
   const dates = new Set<string>();
 
-  for (const dbPath of await listConversationDatabases(join(dir, CONVERSATIONS_DIR))) {
-    const session = await readSessionInfo(dbPath);
-    const timestamp = session.createdAt ?? await fileModifiedTs(dbPath);
-    if (timestamp) dates.add(dateKey(timestamp));
+  for (const dir of roots) {
+    for (const dbPath of await listConversationDatabases(join(dir, CONVERSATIONS_DIR))) {
+      const session = await readSessionInfo(dbPath);
+      const timestamp = session.createdAt ?? await fileModifiedTs(dbPath);
+      if (timestamp) dates.add(dateKey(timestamp));
+    }
   }
 
   return dates;
@@ -285,32 +424,35 @@ export function parseGeneration(blob: Buffer): ParsedGeneration | null {
   const usage = decodeProtoMessage(usageBytes);
   if (!usage) return null;
 
-  const systemPrompt = safeVarint(usage, USAGE_SYSTEM_PROMPT_INPUT) ?? 0;
+  const modelId = safeVarint(usage, USAGE_MODEL_ID);
   const freshInput = safeVarint(usage, USAGE_FRESH_INPUT) ?? 0;
+  const cacheWrite = safeVarint(usage, USAGE_CACHE_WRITE_INPUT) ?? 0;
   const cacheRead = safeVarint(usage, USAGE_CACHE_READ_INPUT) ?? 0;
-  const output = safeVarint(usage, USAGE_OUTPUT) ?? 0;
-  const thinking = safeVarint(usage, USAGE_THINKING_OUTPUT) ?? 0;
+  const reportedReasoning = safeVarint(usage, USAGE_THINKING_OUTPUT) ?? 0;
+  const visibleOutput = safeVarint(usage, USAGE_VISIBLE_OUTPUT);
+  const totalOutput = safeVarint(usage, USAGE_TOTAL_OUTPUT) ?? ((visibleOutput ?? 0) + reportedReasoning);
+  const output = visibleOutput === undefined
+    ? Math.max(0, totalOutput - reportedReasoning)
+    : Math.min(visibleOutput, totalOutput);
+  const reasoning = Math.max(0, totalOutput - output);
 
-  // 只有固定 system-prompt 扣费、没有任何真实信号的记录是空 generation 存根
-  // （本机上同时缺 responseId）。既不算 usage，也不算 event。
-  if (freshInput + cacheRead + output + thinking === 0) return null;
+  // 没有任何真实 token 信号的记录是空 generation 存根（常只含 modelId），跳过。
+  if (freshInput + cacheWrite + cacheRead + totalOutput === 0) return null;
 
   return {
     responseId: readText(usage, USAGE_RESPONSE_ID),
-    model: parseModel(chat),
+    model: parseModel(chat, modelId),
     tokens: {
-      // system-prompt 扣费是每次生成真实计入的 input，但不能和 cache-read 相加。
-      input: systemPrompt + freshInput,
+      input: freshInput,
       cached: cacheRead,
-      // Antigravity 没有 cache-write 指标。
-      cacheWrite: 0,
+      cacheWrite,
       output,
-      reasoning: thinking,
+      reasoning,
     },
   };
 }
 
-function parseModel(chat: ProtoMessage): string {
+function parseModel(chat: ProtoMessage, usageModelId?: number): string {
   const direct = readText(chat, CHAT_MODEL_ID);
   if (direct) return direct;
 
@@ -322,6 +464,10 @@ function parseModel(chat: ProtoMessage): string {
     if (readText(entry, LABEL_KEY) !== LABEL_MODEL_ENUM) continue;
     const value = readText(entry, LABEL_VALUE);
     if (value) return value;
+  }
+
+  if (usageModelId && usageModelId > 0) {
+    return ANTIGRAVITY_MODEL_IDS[usageModelId] ?? `antigravity-model-${usageModelId}`;
   }
 
   return 'unknown';
@@ -404,6 +550,7 @@ function decodeFileUri(raw?: string): string | undefined {
  */
 async function collectLegacyActivity(
   dir: string,
+  channel: 'cli' | 'ide',
   grouped: ReturnType<typeof initDateMap>,
   sessionsByBreakdown: Map<string, Set<string>>,
   sessionsWithUsage: Set<string>,
@@ -421,14 +568,14 @@ async function collectLegacyActivity(
     const dayMap = grouped.get(usageDate);
     if (!dayMap) continue;
 
-    const breakdownKey = `${modelFields.model}|unknown`;
+    const breakdownKey = `google|${channel}|${modelFields.model}|unknown`;
     accumulate(
       dayMap,
       breakdownKey,
       {
         provider: 'google',
         product: 'antigravity',
-        channel: 'ide',
+        channel,
         ...modelFields,
         project: 'unknown',
         inputTokens: 0,
