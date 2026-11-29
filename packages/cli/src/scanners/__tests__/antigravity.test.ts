@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { scanAntigravityDates, parseGeneration } from '../antigravity.js';
+import { discoverAntigravityRoots, scanAntigravityDates, parseGeneration } from '../antigravity.js';
 
 let tmpDir: string;
 
@@ -55,24 +55,28 @@ function textField(field: number, value: string): Buffer {
 }
 
 interface UsageOptions {
-  systemPrompt?: number;
+  modelId?: number;
   freshInput?: number;
+  totalOutput?: number;
+  cacheWrite?: number;
   cacheRead?: number;
-  output?: number;
   thinking?: number;
+  output?: number;
   responseId?: string;
-  /** 追加的未知 / 派生字段（field 3、6、7…）。 */
+  /** 追加的未知 / 派生字段（field 6、7…）。 */
   extra?: Buffer[];
 }
 
 /** ChatModel.usage（field 4）。 */
 function usageMessage(options: UsageOptions = {}): Buffer {
   const parts: Buffer[] = [];
-  if (options.systemPrompt !== undefined) parts.push(varintField(1, options.systemPrompt));
+  if (options.modelId !== undefined) parts.push(varintField(1, options.modelId));
   if (options.freshInput !== undefined) parts.push(varintField(2, options.freshInput));
+  if (options.totalOutput !== undefined) parts.push(varintField(3, options.totalOutput));
+  if (options.cacheWrite !== undefined) parts.push(varintField(4, options.cacheWrite));
   if (options.cacheRead !== undefined) parts.push(varintField(5, options.cacheRead));
-  if (options.output !== undefined) parts.push(varintField(9, options.output));
-  if (options.thinking !== undefined) parts.push(varintField(10, options.thinking));
+  if (options.thinking !== undefined) parts.push(varintField(9, options.thinking));
+  if (options.output !== undefined) parts.push(varintField(10, options.output));
   if (options.responseId !== undefined) parts.push(textField(11, options.responseId));
   parts.push(...options.extra ?? []);
   return Buffer.concat(parts);
@@ -181,8 +185,9 @@ const CREATED_AT_MS = Date.UTC(2026, 1, 10, 12, 0, 0);
 
 function simpleGeneration(options: {
   model?: string;
-  systemPrompt?: number;
+  modelId?: number;
   freshInput?: number;
+  cacheWrite?: number;
   cacheRead?: number;
   output?: number;
   thinking?: number;
@@ -191,8 +196,9 @@ function simpleGeneration(options: {
   return generatorMetadata(chatModelMessage({
     model: options.model ?? 'gemini-3.8-flash',
     usage: usageMessage({
-      systemPrompt: options.systemPrompt ?? 1318,
+      modelId: options.modelId ?? 1318,
       freshInput: options.freshInput ?? 2000,
+      ...options.cacheWrite !== undefined ? { cacheWrite: options.cacheWrite } : {},
       ...options.cacheRead !== undefined ? { cacheRead: options.cacheRead } : {},
       output: options.output ?? 300,
       thinking: options.thinking ?? 50,
@@ -232,8 +238,8 @@ describe('scanAntigravityDates token parsing', () => {
         projectAlias: undefined,
         eventCount: 1,
         sessionCount: 1,
-        // system-prompt(1318) + fresh(2000)
-        inputTokens: 3318,
+        // field 1 为数字 modelId，不再计入 inputTokens
+        inputTokens: 2000,
         cachedInputTokens: 18000,
         cacheWriteTokens: 0,
         outputTokens: 300,
@@ -258,10 +264,9 @@ describe('scanAntigravityDates token parsing', () => {
 
     expect(breakdown.eventCount).toBe(3);
     expect(breakdown.sessionCount).toBe(1);
-    expect(breakdown.inputTokens).toBe(1318 * 3 + 3000);
+    expect(breakdown.inputTokens).toBe(3000);
     expect(breakdown.outputTokens).toBe(60);
     expect(breakdown.reasoningOutputTokens).toBe(15);
-    // 没有 cache-write 指标，恒为 0
     expect(breakdown.cacheWriteTokens).toBe(0);
   });
 
@@ -271,7 +276,7 @@ describe('scanAntigravityDates token parsing', () => {
       trajectory: trajectoryMetadata({ createdAtMs: CREATED_AT_MS }),
       generations: [
         generatorMetadata(chatModelMessage({
-          usage: usageMessage({ systemPrompt: 1318, freshInput: 10, output: 1, responseId: 'resp-1' }),
+          usage: usageMessage({ modelId: 1318, freshInput: 10, output: 1, responseId: 'resp-1' }),
           labels: [['model_enum', 'MODEL_PLACEHOLDER_M318']],
         })),
       ],
@@ -283,13 +288,39 @@ describe('scanAntigravityDates token parsing', () => {
     expect(breakdown.model).toBe('MODEL_PLACEHOLDER_M318');
   });
 
+  it('maps numeric usage.modelId when both raw model string and label are absent', async () => {
+    const baseDir = join(tmpDir, 'antigravity');
+    await writeConversationDb(baseDir, 'session-a', {
+      trajectory: trajectoryMetadata({ createdAtMs: CREATED_AT_MS }),
+      generations: [
+        generatorMetadata(chatModelMessage({
+          usage: usageMessage({ modelId: 1533, freshInput: 10, output: 5, responseId: 'resp-neon' }),
+        })),
+        generatorMetadata(chatModelMessage({
+          usage: usageMessage({ modelId: 1403, freshInput: 20, output: 8, responseId: 'resp-claude' }),
+        })),
+        generatorMetadata(chatModelMessage({
+          usage: usageMessage({ modelId: 99999, freshInput: 30, output: 2, responseId: 'resp-unknown-id' }),
+        })),
+      ],
+    });
+
+    const usageDate = localDateKey(new Date(CREATED_AT_MS));
+    const breakdowns = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
+    const byModel = new Map(breakdowns.map(b => [b.model, b]));
+
+    expect(byModel.get('gemini-4-neon')?.provider).toBe('google');
+    expect(byModel.get('claude-sonnet-5-5-low')?.provider).toBe('anthropic');
+    expect(byModel.get('antigravity-model-99999')?.provider).toBe('google');
+  });
+
   it('keeps unknown as the model when neither model id nor placeholder exists', async () => {
     const baseDir = join(tmpDir, 'antigravity');
     await writeConversationDb(baseDir, 'session-a', {
       trajectory: trajectoryMetadata({ createdAtMs: CREATED_AT_MS }),
       generations: [
         generatorMetadata(chatModelMessage({
-          usage: usageMessage({ systemPrompt: 1318, freshInput: 10, output: 1, responseId: 'resp-1' }),
+          usage: usageMessage({ freshInput: 10, output: 1, responseId: 'resp-1' }),
         })),
       ],
     });
@@ -349,8 +380,10 @@ describe('scanAntigravityDates breakdown splitting', () => {
     const byModel = new Map(breakdowns.map(b => [b.model, b]));
 
     expect(breakdowns).toHaveLength(2);
+    expect(byModel.get('gemini-3.8-flash')?.provider).toBe('google');
     expect(byModel.get('gemini-3.8-flash')?.eventCount).toBe(2);
-    expect(byModel.get('gemini-3.8-flash')?.inputTokens).toBe(1318 * 2 + 400);
+    expect(byModel.get('gemini-3.8-flash')?.inputTokens).toBe(400);
+    expect(byModel.get('claude-sonnet-4-6')?.provider).toBe('anthropic');
     expect(byModel.get('claude-sonnet-4-6')?.eventCount).toBe(1);
     expect(byModel.get('claude-sonnet-4-6')?.cachedInputTokens).toBe(0);
   });
@@ -426,7 +459,7 @@ describe('scanAntigravityDates usage date attribution', () => {
     const usageDate = localDateKey(mtime);
     const [breakdown] = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
     expect(breakdown.eventCount).toBe(1);
-    expect(breakdown.inputTokens).toBe(3318);
+    expect(breakdown.inputTokens).toBe(2000);
   });
 
   it('falls back to the DB mtime when the session timestamp is untrustworthy', async () => {
@@ -482,7 +515,7 @@ describe('scanAntigravityDates deduplication', () => {
     const breakdowns = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
     expect(breakdowns).toHaveLength(1);
     expect(breakdowns[0].eventCount).toBe(1);
-    expect(breakdowns[0].inputTokens).toBe(1318 + 5000);
+    expect(breakdowns[0].inputTokens).toBe(5000);
   });
 
   it('deduplicates repeated responseIds inside one database', async () => {
@@ -513,7 +546,7 @@ describe('scanAntigravityDates deduplication', () => {
     const usageDate = localDateKey(new Date(CREATED_AT_MS));
     const [breakdown] = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
     expect(breakdown.eventCount).toBe(2);
-    expect(breakdown.inputTokens).toBe(1318 * 2 + 30);
+    expect(breakdown.inputTokens).toBe(30);
   });
 });
 
@@ -524,8 +557,9 @@ describe('scanAntigravityDates deduplication', () => {
 describe('parseGeneration protobuf handling', () => {
   it('parses the documented field map into tokens', () => {
     const parsed = parseGeneration(simpleGeneration({
-      systemPrompt: 1318,
+      modelId: 1318,
       freshInput: 2000,
+      cacheWrite: 120,
       cacheRead: 18000,
       output: 300,
       thinking: 50,
@@ -535,31 +569,31 @@ describe('parseGeneration protobuf handling', () => {
     expect(parsed).toEqual({
       responseId: 'resp-1',
       model: 'gemini-3.8-flash',
-      tokens: { input: 3318, cached: 18000, cacheWrite: 0, output: 300, reasoning: 50 },
+      tokens: { input: 2000, cached: 18000, cacheWrite: 120, output: 300, reasoning: 50 },
     });
   });
 
-  it('ignores the derived output total (field 3) and the unidentified field 6', () => {
+  it('derives output and reasoning consistently with totalOutput (field 3) and ignores field 6', () => {
     const parsed = parseGeneration(generatorMetadata(chatModelMessage({
       model: 'gemini-3.8-flash',
       usage: usageMessage({
-        systemPrompt: 1318,
+        modelId: 1318,
         freshInput: 10,
+        totalOutput: 350,
         output: 300,
         thinking: 50,
-        // field 3 恒等于 output + thinking，field 6 语义未确认：都不能计入
-        extra: [varintField(3, 350), varintField(6, 24)],
+        extra: [varintField(6, 24)],
         responseId: 'resp-1',
       }),
     })));
 
-    expect(parsed?.tokens).toEqual({ input: 1328, cached: 0, cacheWrite: 0, output: 300, reasoning: 50 });
+    expect(parsed?.tokens).toEqual({ input: 10, cached: 0, cacheWrite: 0, output: 300, reasoning: 50 });
   });
 
-  it('skips system-prompt-only stub rows', () => {
+  it('skips model-id-only stub rows without real token counts', () => {
     const parsed = parseGeneration(generatorMetadata(chatModelMessage({
       model: 'gemini-3.8-flash',
-      usage: usageMessage({ systemPrompt: 1318 }),
+      usage: usageMessage({ modelId: 1417 }),
     })));
 
     expect(parsed).toBeNull();
@@ -596,7 +630,7 @@ describe('parseGeneration protobuf handling', () => {
     const parsed = parseGeneration(generatorMetadata(
       chatModelMessage({
         model: 'gemini-3.8-flash',
-        usage: usageMessage({ systemPrompt: 1318, freshInput: 10, output: 1, responseId: 'resp-1' }),
+        usage: usageMessage({ modelId: 1318, freshInput: 10, output: 1, responseId: 'resp-1' }),
         // 未知字段：varint / 字符串 / 嵌套消息 / fixed64 / fixed32
         extra: [
           varintField(30, 7),
@@ -611,7 +645,7 @@ describe('parseGeneration protobuf handling', () => {
 
     expect(parsed?.model).toBe('gemini-3.8-flash');
     expect(parsed?.responseId).toBe('resp-1');
-    expect(parsed?.tokens).toEqual({ input: 1328, cached: 0, cacheWrite: 0, output: 1, reasoning: 0 });
+    expect(parsed?.tokens).toEqual({ input: 10, cached: 0, cacheWrite: 0, output: 1, reasoning: 0 });
   });
 
   it('handles missing usage / model / responseId / timestamp fields', () => {
@@ -623,12 +657,12 @@ describe('parseGeneration protobuf handling', () => {
 
     // 缺 model / responseId / thinking，但 token 有效
     const parsed = parseGeneration(generatorMetadata(chatModelMessage({
-      usage: usageMessage({ systemPrompt: 1318, freshInput: 42, output: 3 }),
+      usage: usageMessage({ freshInput: 42, output: 3 }),
     })));
     expect(parsed).toEqual({
       responseId: undefined,
       model: 'unknown',
-      tokens: { input: 1360, cached: 0, cacheWrite: 0, output: 3, reasoning: 0 },
+      tokens: { input: 42, cached: 0, cacheWrite: 0, output: 3, reasoning: 0 },
     });
   });
 });
@@ -655,7 +689,7 @@ describe('scanAntigravityDates resilience', () => {
     const usageDate = localDateKey(new Date(CREATED_AT_MS));
     const [breakdown] = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
     expect(breakdown.eventCount).toBe(1);
-    expect(breakdown.inputTokens).toBe(3318);
+    expect(breakdown.inputTokens).toBe(2000);
   });
 
   it('ignores databases without a gen_metadata table and empty gen_metadata', async () => {
@@ -682,7 +716,7 @@ describe('scanAntigravityDates resilience', () => {
     const usageDate = localDateKey(new Date(CREATED_AT_MS));
     const [breakdown] = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
     expect(breakdown.eventCount).toBe(2);
-    expect(breakdown.inputTokens).toBe(1318 * 2 + 30);
+    expect(breakdown.inputTokens).toBe(30);
   });
 
   it('ignores .db-wal / .db-shm sidecars and unrelated files', async () => {
@@ -800,5 +834,58 @@ describe('scanAntigravityDates read-only guarantee', () => {
     expect(after).toBe(before);
     expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
     expect(afterStat.size).toBe(beforeStat.size);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// 多目录发现与 T3 Code 托管目录
+// ─────────────────────────────────────────────────────────────
+
+describe('discoverAntigravityRoots & T3 Code support', () => {
+  it('discovers T3 Code antigravity-acp directories alongside standard roots', async () => {
+    const fakeHome = join(tmpDir, 'home');
+    const t3Root = join(fakeHome, '.t3', 'userdata', 'providers', 'antigravity', 'profile-hash-1', 'antigravity-acp');
+    await mkdir(t3Root, { recursive: true });
+
+    const roots = await discoverAntigravityRoots(undefined, fakeHome, {});
+    expect(roots).toContain(join(fakeHome, '.gemini', 'antigravity'));
+    expect(roots).toContain(join(fakeHome, '.config', 'antigravity'));
+    expect(roots).toContain(t3Root);
+  });
+
+  it('respects ANTIGRAVITY_DATA_DIR and deduplicates symlinked roots', async () => {
+    const fakeHome = join(tmpDir, 'home');
+    const customDir = join(tmpDir, 'custom-agy');
+    const linkedDir = join(tmpDir, 'custom-agy-link');
+    await mkdir(customDir, { recursive: true });
+    await symlink(customDir, linkedDir);
+
+    const roots = await discoverAntigravityRoots(undefined, fakeHome, {
+      ANTIGRAVITY_DATA_DIR: `${customDir}, ${linkedDir}`,
+    });
+    expect(roots).toEqual([customDir]);
+  });
+
+  it('tags T3 Code antigravity-acp sessions with cli channel and inferred provider', async () => {
+    const t3AcpDir = join(tmpDir, 'antigravity-acp');
+    await writeConversationDb(t3AcpDir, 'session-t3', {
+      trajectory: trajectoryMetadata({
+        createdAtMs: CREATED_AT_MS,
+        workspaceUri: 'file:///Users/dev/aiusage',
+      }),
+      generations: [
+        simpleGeneration({ model: 'gemini-4-neon', modelId: 1533, freshInput: 1000, output: 200, thinking: 100, responseId: 'resp-t3-1' }),
+        simpleGeneration({ model: 'claude-sonnet-5-5-low', modelId: 1403, freshInput: 500, output: 150, thinking: 0, responseId: 'resp-t3-2' }),
+      ],
+    });
+
+    const usageDate = localDateKey(new Date(CREATED_AT_MS));
+    const breakdowns = (await scanAntigravityDates([usageDate], t3AcpDir)).get(usageDate) ?? [];
+    const byModel = new Map(breakdowns.map(b => [b.model, b]));
+
+    expect(byModel.get('gemini-4-neon')?.channel).toBe('cli');
+    expect(byModel.get('gemini-4-neon')?.provider).toBe('google');
+    expect(byModel.get('claude-sonnet-5-5-low')?.channel).toBe('cli');
+    expect(byModel.get('claude-sonnet-5-5-low')?.provider).toBe('anthropic');
   });
 });

@@ -106,7 +106,7 @@ export async function scanDates(targetDates: string[], options: ScanOptions = {}
 
   const selected = options.tools ? new Set(options.tools) : undefined;
   const scannerDefinitions: Array<{ name: string; products: string[]; scan: () => Promise<Map<string, IngestBreakdown[]>> }> = [
-    { name: 'antigravity', products: ['antigravity'], scan: () => scanAntigravityDates(uniqueDates) },
+    { name: 'antigravity', products: ['antigravity'], scan: () => scanAntigravityDates(uniqueDates, undefined, options.projectAliases) },
     { name: 'claude-code', products: ['claude-code'], scan: () => scanClaudeDates(uniqueDates, undefined, options.projectAliases) },
     {
       name: 'codex',

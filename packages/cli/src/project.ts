@@ -1,6 +1,7 @@
 import { open, readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
+import { discoverAntigravityRoots } from './scanners/antigravity.js';
 import { getCodexBaseDir } from './scanners/codex.js';
 import { resolveKimiCodeHome } from './scanners/kimi.js';
 import { resolveTraeNativeCacheDir } from './scanners/trae.js';
@@ -322,26 +323,28 @@ async function discoverCopilotVscodeProjects(): Promise<string[]> {
 }
 
 async function discoverAntigravityProjects(): Promise<string[]> {
-  const dir = join(homedir(), '.gemini', 'antigravity', 'knowledge');
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
   const projects = new Set<string>();
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-
-    const metadataPath = join(dir, entry.name, 'metadata.json');
+  for (const root of await discoverAntigravityRoots()) {
+    const dir = join(root, 'knowledge');
+    let entries;
     try {
-      const raw = await readFile(metadataPath, 'utf-8');
-      const data = JSON.parse(raw) as { title?: string };
-      const name = data.title?.trim() || entry.name.trim();
-      if (name && name !== 'unknown') projects.add(name);
+      entries = await readdir(dir, { withFileTypes: true });
     } catch {
       continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+
+      const metadataPath = join(dir, entry.name, 'metadata.json');
+      try {
+        const raw = await readFile(metadataPath, 'utf-8');
+        const data = JSON.parse(raw) as { title?: string };
+        const name = data.title?.trim() || entry.name.trim();
+        if (name && name !== 'unknown') projects.add(name);
+      } catch {
+        continue;
+      }
     }
   }
 

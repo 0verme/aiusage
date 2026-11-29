@@ -15,13 +15,43 @@ export const google: Record<string, ProductPricing> = {
 
   'gemini-cli': {
     models: {
-      // ── Gemini 3.x 系列 ──
-      'gemini-3.5-flash': {
+      // ── Gemini 4.x 系列 ──
+      'gemini-4-neon': {
         currency: 'USD',
-        input_per_million: 1.5,
-        output_per_million: 9,
+        source_url: 'https://aistudio.google.com/docs/pricing',
+        checked_at: '2026-11-23',
+        input_per_million: 3,
         cached_input_per_million: 0.15,
+        output_per_million: 15,
       },
+      'gemini-4-carbon': {
+        currency: 'USD',
+        source_url: 'https://aistudio.google.com/docs/pricing',
+        checked_at: '2026-11-23',
+        notes: 'introductory price through 2026-11-30; implicit caching only',
+        input_per_million: 2,
+        cached_input_per_million: 0.1,
+        output_per_million: 10,
+      },
+      'gemini-4-argon': {
+        currency: 'USD',
+        source_url: 'https://aistudio.google.com/docs/pricing',
+        checked_at: '2026-11-23',
+        notes: 'introductory price through 2026-11-30; implicit caching only',
+        input_per_million: 2,
+        cached_input_per_million: 0.1,
+        output_per_million: 10,
+      },
+      'gemini-4-hydrogen': {
+        currency: 'USD',
+        source_url: 'https://aistudio.google.com/docs/pricing',
+        checked_at: '2026-11-23',
+        input_per_million: 1.5,
+        cached_input_per_million: 0.075,
+        output_per_million: 7.5,
+      },
+
+      // ── Gemini 3.x 系列 ──
       'gemini-3.8-flash': {
         exact_model_only: true,
         currency: 'USD',
@@ -31,6 +61,30 @@ export const google: Record<string, ProductPricing> = {
         input_per_million: 0.75,
         cached_input_per_million: 0.075,
         output_per_million: 3.75,
+      },
+      'gemini-3.7-flash': {
+        currency: 'USD',
+        source_url: 'https://aistudio.google.com/docs/pricing',
+        checked_at: '2026-11-23',
+        notes: 'introductory price through 2026-12-31; cache storage is excluded',
+        input_per_million: 0.75,
+        cached_input_per_million: 0.075,
+        output_per_million: 3.75,
+      },
+      'gemini-3.6-flash': {
+        currency: 'USD',
+        source_url: 'https://aistudio.google.com/docs/pricing',
+        checked_at: '2026-11-23',
+        notes: 'introductory price through 2026-12-31; cache storage is excluded',
+        input_per_million: 0.75,
+        cached_input_per_million: 0.075,
+        output_per_million: 3.75,
+      },
+      'gemini-3.5-flash': {
+        currency: 'USD',
+        input_per_million: 1.5,
+        output_per_million: 9,
+        cached_input_per_million: 0.15,
       },
       'gemini-3.1-pro-preview': {
         currency: 'USD',

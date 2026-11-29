@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { readConfig, getConfigPath } from './config.js';
 import { fetchHealth } from './api.js';
 import { getScheduleStatus } from './schedule.js';
+import { discoverAntigravityRoots } from './scanners/antigravity.js';
 import { getCodexBaseDir } from './scanners/codex.js';
 import { resolveKimiCodeHome } from './scanners/kimi.js';
 import { detectOpenCodeSqliteRuntime, resolveOpenCodeSources } from './scanners/opencode.js';
@@ -176,6 +177,7 @@ export async function runDoctor(lang: Lang = 'zh'): Promise<Check[]> {
   // 工具检测
   const g3 = s.groupTools;
   const home = homedir();
+  const antigravityDirs = await discoverAntigravityRoots(undefined, home);
   const tools: ToolDef[] = [
     { dirs: [join(home, '.config', 'claude', 'projects'), join(home, '.claude', 'projects')], label: 'Claude Code', exts: ['.jsonl'] },
     { dirs: [getCodexBaseDir()], label: 'Codex CLI', exts: ['.jsonl'] },
@@ -190,7 +192,7 @@ export async function runDoctor(lang: Lang = 'zh'): Promise<Check[]> {
       exts: ['.log', '.json', '.jsonl'],
     },
     { dirs: [join(home, '.gemini', 'tmp')], label: 'Gemini CLI', exts: ['.json', '.jsonl'] },
-    { dirs: [join(home, '.gemini', 'antigravity')], label: 'Antigravity', exts: ['.json'] },
+    { dirs: antigravityDirs, label: 'Antigravity', exts: ['.db', '.json'] },
     { dirs: [join(home, '.qwen', 'projects'), join(home, '.qwen', 'tmp')], label: 'Qwen Code', exts: ['.jsonl'] },
     { dirs: [join(resolveKimiCodeHome(home), 'sessions')], label: 'Kimi Code', exts: ['.jsonl'] },
     { dirs: [join(home, '.kimi', 'sessions')], label: 'Kimi CLI (legacy)', exts: ['.jsonl'] },
