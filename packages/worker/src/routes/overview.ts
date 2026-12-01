@@ -1,4 +1,4 @@
-import { CACHE_PRESETS, jsonCached, jsonError } from "../utils/response.js";
+import { CACHE_PRESETS, jsonCached, jsonError, jsonNoStore } from "../utils/response.js";
 import {
 	resolvePublicProjectFilter,
 	toPublicInteractionItems,
@@ -38,6 +38,7 @@ export const TOTAL_TOKENS_SQL = `
   COALESCE(b.reasoning_output_tokens, 0)
 `;
 
+const PRICED_ROW_SQL = "b.cost_status != 'unavailable' AND b.cost_source != 'legacy_unknown'";
 const PROJECT_DISPLAY_SQL = `COALESCE(b.project_alias, b.project_display)`;
 const ACTIVITY_PROJECT_DISPLAY_SQL = `COALESCE(a.project_alias, a.project_display)`;
 const PROVIDER_SQL = canonicalProviderSqlExpression("b.provider", "b.model");
@@ -97,13 +98,15 @@ export function buildModelAggregationQuery(
       SELECT
         ${modelExpression} AS value,
         ${mergeModelAliases ? `GROUP_CONCAT(DISTINCT ${RAW_MODEL_SQL}) AS raw_models,` : ""}
+        COUNT(*) AS total_rows,
+        SUM(CASE WHEN ${PRICED_ROW_SQL} THEN 1 ELSE 0 END) AS priced_rows,
+        SUM(CASE WHEN ${PRICED_ROW_SQL} THEN b.estimated_cost_usd ELSE 0 END) AS known_usd,
         COALESCE(SUM(b.estimated_cost_usd), 0) AS estimated_cost_usd,
         COALESCE(SUM(b.event_count), 0) AS event_count,
         COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) AS total_tokens
       FROM daily_usage_breakdown b
       ${whereClause}
       GROUP BY ${modelExpression}
-      HAVING value IS NOT NULL AND value != ''
       ORDER BY total_tokens DESC, value ASC
     `;
 }
@@ -171,6 +174,14 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 	const modelDatabaseValues = await loadCanonicalModelFilterValues(baseFilters, env);
 	const filters = { ...baseFilters, modelDatabaseValues };
 	const mergeModelAliases = filters.mergeModelAliases !== false;
+	if (filters.range === "latest") {
+		const scope = buildWhere(filters);
+		const latest = await prepareQuery(env, `
+			SELECT MAX(b.usage_date) AS day FROM daily_usage_breakdown b ${scope.whereClause}
+		`).bind(...scope.params).first<{ day: string | null }>();
+		filters.minDate = filters.maxDate = latest?.day ?? todayDateString();
+		filters.rangeDays = 1;
+	}
 	const where = buildWhere(filters);
 	const snapshotWhere = buildSnapshotWhere(filters);
 	const previousFilters = buildPreviousFilters(filters);
@@ -212,6 +223,8 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 	] = await Promise.all([
 		prepareQuery(env, `
       SELECT
+        COUNT(DISTINCT b.device_id) AS active_devices,
+        MAX(b.updated_at) AS last_usage_update,
         COUNT(DISTINCT b.usage_date) AS active_days,
         COALESCE(SUM(b.event_count), 0) AS total_events,
         COALESCE(SUM(b.session_count), 0) AS total_sessions,
@@ -222,6 +235,8 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
     `)
 			.bind(...where.params)
 			.first<{
+				active_devices: number;
+				last_usage_update: string | null;
 				active_days: number;
 				total_events: number;
 				total_sessions: number;
@@ -289,7 +304,7 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 		prepareQuery(env, `
       SELECT
         COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) AS total_tokens,
-        COALESCE(SUM(CASE WHEN b.cost_status != 'unavailable' AND b.cost_source != 'legacy_unknown' THEN ${TOTAL_TOKENS_SQL} ELSE 0 END), 0) AS covered_tokens,
+        COALESCE(SUM(CASE WHEN ${PRICED_ROW_SQL} THEN ${TOTAL_TOKENS_SQL} ELSE 0 END), 0) AS covered_tokens,
         COALESCE(SUM(CASE WHEN b.cost_status = 'unavailable' THEN ${TOTAL_TOKENS_SQL} ELSE 0 END), 0) AS unpriced_tokens,
         COALESCE(SUM(CASE WHEN b.cost_status != 'unavailable' AND b.cost_source = 'explicit_free' THEN ${TOTAL_TOKENS_SQL} ELSE 0 END), 0) AS explicit_free_tokens,
         COALESCE(SUM(CASE WHEN b.cost_status != 'unavailable' AND b.cost_source = 'legacy_unknown' THEN ${TOTAL_TOKENS_SQL} ELSE 0 END), 0) AS legacy_unknown_tokens,
@@ -332,6 +347,9 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 			.all<{
 				value: string;
 				raw_models?: string;
+				priced_rows: number;
+				total_rows: number;
+				known_usd: number;
 				estimated_cost_usd: number;
 				event_count: number;
 				total_tokens: number;
@@ -426,6 +444,7 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 		(modelRows.results ?? []).map((row) => ({
 			model: row.value,
 			rawModels: row.raw_models,
+			pricing: { pricedRows: row.priced_rows, totalRows: row.total_rows, knownUsd: row.known_usd, unverifiedUsd: row.estimated_cost_usd - row.known_usd },
 			estimatedCostUsd: row.estimated_cost_usd,
 			eventCount: row.event_count,
 			totalTokens: row.total_tokens,
@@ -433,9 +452,14 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 		mergeModelAliases,
 	);
 
-	return jsonCached(
+	const respond = (data: unknown) => filters.range === "custom" || filters.range === "latest"
+		? jsonNoStore(data, true)
+		: jsonCached(data, CACHE_PRESETS.dashboard, true);
+	return respond(
 		{
 			totalDays: filters.rangeDays ?? activeDays,
+			activeDevices: Number(summary?.active_devices ?? 0),
+			lastUsageUpdate: summary?.last_usage_update ?? null,
 			activeDays,
 			totalEvents,
 			totalSessions,
@@ -464,6 +488,7 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 			modelCostShare: modelAggregates.map((row) => ({
 				value: row.value,
 				label: row.displayName,
+				pricing: row.pricing,
 				estimatedCostUsd: roundUsd(row.estimatedCostUsd),
 				eventCount: row.eventCount,
 				totalTokens: row.totalTokens,
@@ -486,6 +511,8 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 			filters: {
 				selection: {
 					range: filters.range,
+					startDate: filters.minDate ?? trendRows.results?.at(0)?.usage_date ?? null,
+					endDate: filters.maxDate ?? trendRows.results?.at(-1)?.usage_date ?? null,
 					deviceId: filters.deviceId,
 					provider: filters.provider,
 					product: filters.product,
@@ -504,14 +531,14 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 				},
 			},
 		},
-		CACHE_PRESETS.dashboard,
-		true,
 	);
 }
 
 export function parseFilters(url: URL): DashboardFilters | null {
 	const range = readTextParam(url, "range") ?? "30d";
-	const window = buildDateWindow(range);
+	const window = range === "custom"
+		? customDateWindow(url.searchParams.get("startDate"), url.searchParams.get("endDate"))
+		: buildDateWindow(range === "latest" ? "all" : range);
 	if (!window) return null;
 	const mergeModelAliases = readBooleanParam(url, "mergeModelAliases", true);
 	const requestedModels = readTextParams(url, "model");
@@ -537,6 +564,16 @@ export function parseFilters(url: URL): DashboardFilters | null {
 		project: readTextParams(url, "project"),
 		mergeModelAliases,
 	};
+}
+
+function customDateWindow(start: string | null, end: string | null) {
+	const valid = (day: string | null): day is string => {
+		if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+		const date = new Date(day + "T00:00:00Z");
+		return Number.isFinite(date.getTime()) && formatDate(date) === day;
+	};
+	if (!valid(start) || !valid(end) || start > end) return null;
+	return { minDate: start, maxDate: end, days: diffUtcDays(parseDateOnly(start), parseDateOnly(end)) + 1 };
 }
 
 function readTextParams(url: URL, key: string): string[] {

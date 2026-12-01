@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import {
+  ReceiptText,
   RotateCw,
   Sun,
   Moon,
@@ -43,6 +44,8 @@ import type { InteractionMetricItem, InteractionMetricsPayload } from '@aiusage/
 // ────────────────────────────────────────
 // Constants
 // ────────────────────────────────────────
+
+const ReceiptDialog = lazy(() => import('./components/receipt/receipt-dialog'));
 
 function getRanges(t: T) {
   return [
@@ -292,6 +295,8 @@ function InteractionMetricsSection({
 // ────────────────────────────────────────
 
 export function App() {
+  const receiptTrigger = useRef<HTMLButtonElement>(null);
+  const [receiptOpen, setReceiptOpen] = useState(false);
   const [filters, setFilters] = useState<FiltersState>({
     range: '30d', deviceIds: [], products: [], models: [], mergeModelAliases: true,
   });
@@ -405,6 +410,11 @@ export function App() {
             <HeaderLogo />
           </h1>
           <div className="flex items-center gap-2 ml-auto">
+            <button ref={receiptTrigger} className="inline-flex h-[34px] items-center gap-1.5 rounded-[10px] border px-2 text-xs font-medium sm:px-3"
+              style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--fg2)' }}
+              aria-label={locale === 'zh' ? '消费小票' : 'Usage Receipt'} aria-haspopup="dialog" onClick={() => setReceiptOpen(true)}>
+              <ReceiptText size={16}/><span className="hidden sm:inline">{locale === 'zh' ? '消费小票' : 'Usage Receipt'}</span>
+            </button>
             <ThemeToggle value={theme} onChange={setTheme} locale={locale} />
             <LangToggle value={locale} onChange={setLocale} />
             <button
@@ -419,6 +429,8 @@ export function App() {
         </div>
 
       </header>
+
+      {receiptOpen && <Suspense fallback={null}><ReceiptDialog filters={filters} overview={overview} locale={locale} isDemo={isDemo} onClose={() => { setReceiptOpen(false); requestAnimationFrame(() => receiptTrigger.current?.focus()); }}/></Suspense>}
 
       {isDemo && (
         <div

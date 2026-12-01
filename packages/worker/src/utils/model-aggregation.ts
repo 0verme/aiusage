@@ -1,6 +1,9 @@
 import { canonicalizeModel, displayModelName } from "@aiusage/shared";
 
+type ModelPricing = NonNullable<import("@aiusage/shared").ModelShareItem["pricing"]>;
+
 export interface ModelAggregationRow {
+	pricing?: ModelPricing;
 	model?: string | null;
 	rawModels?: string | readonly string[] | null;
 	estimatedCostUsd?: number | null;
@@ -9,6 +12,7 @@ export interface ModelAggregationRow {
 }
 
 export interface CanonicalModelAggregate {
+	pricing?: ModelPricing;
 	value: string;
 	displayName: string;
 	estimatedCostUsd: number;
@@ -58,18 +62,26 @@ export function mergeCanonicalModelRows(
 			eventCount: number;
 			totalTokens: number;
 			rawModels: Set<string>;
+			pricing?: ModelPricing;
 		}
 	>();
 
 	for (const row of rows) {
 		const value = canonicalModelValue(row.model, mergeModelAliases);
 		const existing = merged.get(value);
-		const target = existing ?? {
+		const target: NonNullable<typeof existing> = existing ?? {
 			estimatedCostUsd: 0,
 			eventCount: 0,
 			totalTokens: 0,
 			rawModels: new Set<string>(),
 		};
+		if (row.pricing) {
+			const pricing = target.pricing ??= { knownUsd: 0, unverifiedUsd: 0, pricedRows: 0, totalRows: 0 };
+			pricing.knownUsd += row.pricing.knownUsd;
+			pricing.unverifiedUsd += row.pricing.unverifiedUsd;
+			pricing.pricedRows += row.pricing.pricedRows;
+			pricing.totalRows += row.pricing.totalRows;
+		}
 		target.estimatedCostUsd += Number(row.estimatedCostUsd ?? 0);
 		target.eventCount += Number(row.eventCount ?? 0);
 		target.totalTokens += Number(row.totalTokens ?? 0);
@@ -84,6 +96,7 @@ export function mergeCanonicalModelRows(
 			const rawModels = [...row.rawModels].sort((left, right) => left.localeCompare(right));
 			return {
 				value,
+				...(row.pricing && { pricing: row.pricing }),
 				displayName: mergeModelAliases ? displayModelName(value) : value,
 				estimatedCostUsd: row.estimatedCostUsd,
 				eventCount: row.eventCount,

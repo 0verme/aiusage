@@ -54,6 +54,14 @@ A self-hosted, privacy-first system for tracking how much you spend on AI coding
 - **Visualizes costs** — public dashboard with trends, model breakdowns, cost per session, and more
 - **You own the data** — deploys to your Cloudflare account (free tier is enough), no third-party services
 
+### AI Usage Receipt
+
+Open **Usage Receipt** in the dashboard header to print a daily, weekly, monthly, yearly or custom receipt. Pull the paper by its bottom edge, save the full-size PNG or share it from a supported mobile browser. The receipt starts with the latest recorded day and can inherit the dashboard's dates and filters.
+
+<p align="center"><a href="./docs/assets/receipt/preview-1440.webp"><img src="./docs/assets/receipt/full-1440.webp" width="360" alt="Thermal receipt showing model usage, known API-equivalent cost and pricing coverage"></a></p>
+
+Model totals include unpriced tokens. An asterisk marks a known subtotal, and device and project names are hidden by default. [Data definitions, mobile preview and original PNG](./docs/usage-receipt.md)
+
 ### Architecture
 
 ```mermaid
