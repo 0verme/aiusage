@@ -223,3 +223,16 @@ describe('overview response contract', () => {
     });
   });
 });
+
+describe('receipt date selection', () => {
+  it('validates exact calendar dates and keeps every selected dimension in the same query', () => {
+    const url = new URL('https://example.org/?range=custom&startDate=2024-02-29&endDate=2024-03-01&deviceId=a,b&product=codex,pi&model=m1,m2&project=p1,p2');
+    const filters = parseFilters(url)!;
+    expect(filters.rangeDays).toBe(2);
+    expect(buildWhere(filters).params).toEqual(['2024-02-29', '2024-03-01', 'a', 'b', 'codex', 'pi', 'm1', 'm2', 'p1', 'p2']);
+    for (const invalid of ['2024-02-30', '2024-03-02', '', '2024-2-1']) {
+      url.searchParams.set('startDate', invalid);
+      expect(parseFilters(url)).toBeNull();
+    }
+  });
+});

@@ -151,6 +151,8 @@ export interface OverviewResponse {
   totalEvents: number;
   totalSessions: number;
   costBearingEvents: number;
+  activeDevices?: number;
+  lastUsageUpdate?: string | null;
   totalCostUsd: number;
   costCoverage?: CostCoveragePayload;
   averageDailyCostUsd: number;
@@ -257,6 +259,8 @@ export interface ShareItem {
 }
 
 export interface ModelShareItem extends ShareItem {
+  /** Stored Pricing Truth amounts with known provenance, before display rounding. */
+  pricing?: { knownUsd: number; unverifiedUsd: number; pricedRows: number; totalRows: number };
   totalTokens: number;
   /** canonical model 下实际出现过的 raw model 值。 */
   rawModels?: string[];
@@ -296,6 +300,8 @@ export interface FacetOption {
 export interface DashboardFiltersPayload {
   selection: {
     range: string;
+    startDate?: string | null;
+    endDate?: string | null;
     deviceId: string[];
     provider: string[];
     product: string[];

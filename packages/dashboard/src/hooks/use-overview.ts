@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { OverviewResponse } from '@aiusage/shared';
 import { DEMO_OVERVIEW, DEMO_HEALTH } from '../demo-data';
-import { arrSum } from '../utils/format';
+import { overviewKpis } from '../utils/overview-kpis';
 import { buildQuery, normalizeModelDimensions, padMonth } from '../utils/data';
 import { getMetricAvailability } from '../utils/metric-availability';
 
@@ -9,6 +9,8 @@ import { getMetricAvailability } from '../utils/metric-availability';
 
 export interface FiltersState {
   range: string;
+  startDate?: string;
+  endDate?: string;
   deviceId?: string;
   product?: string;
   deviceIds?: string[];
@@ -31,8 +33,8 @@ export interface FacetOption {
 
 // ── Fetch helper ──
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const r = await fetch(url);
+export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const r = await fetch(url, init);
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const ct = r.headers.get('content-type') ?? '';
   if (!ct.includes('application/json')) {
@@ -85,15 +87,7 @@ export function useOverview(filters: FiltersState) {
   // Derived KPIs
   const kpis = useMemo(() => {
     if (!overview) return null;
-    const tc = overview.tokenComposition;
-    const totalTokens = arrSum(tc.map((d) => d.totalTokens));
-    const inputTokens = arrSum(tc.map((d) => d.inputTokens));
-    const outputTokens = arrSum(tc.map((d) => d.outputTokens + d.reasoningOutputTokens));
-    const cachedTokens = arrSum(tc.map((d) => d.cachedInputTokens));
-    const denominator = inputTokens + cachedTokens;
-    const cacheHitRate = denominator > 0 ? (cachedTokens / denominator) * 100 : 0;
-    const costPerSession = overview.totalSessions > 0 ? overview.totalCostUsd / overview.totalSessions : 0;
-    return { totalTokens, inputTokens, outputTokens, cachedTokens, cacheHitRate, costPerSession };
+    return overviewKpis(overview);
   }, [overview]);
 
   const metricAvailability = useMemo(() => {

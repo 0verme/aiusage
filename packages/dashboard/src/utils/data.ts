@@ -76,6 +76,16 @@ export function mergeModelShareItems(items: ModelShareItem[]): ModelShareItem[] 
       existing.estimatedCostUsd += Number(item.estimatedCostUsd || 0);
       existing.eventCount += Number(item.eventCount || 0);
       existing.totalTokens += Number(item.totalTokens || 0);
+      if (existing.pricing && item.pricing) {
+        existing.pricing = {
+          knownUsd: existing.pricing.knownUsd + item.pricing.knownUsd,
+          unverifiedUsd: existing.pricing.unverifiedUsd + item.pricing.unverifiedUsd,
+          pricedRows: existing.pricing.pricedRows + item.pricing.pricedRows,
+          totalRows: existing.pricing.totalRows + item.pricing.totalRows,
+        };
+      } else {
+        delete existing.pricing;
+      }
       for (const rawModel of rawModels) existing.rawModelSet.add(rawModel);
       continue;
     }
@@ -190,11 +200,10 @@ function withModelMetadata<T extends { rawModels?: string[]; aliasCount?: number
 }
 
 /** Get all YYYY-MM-DD dates for the current month (1st to last day). */
-export function currentMonthDates(): string[] {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = now.getMonth();
-  const last = new Date(y, m + 1, 0).getDate();
+export function currentMonthDates(now = new Date()): string[] {
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
   const result: string[] = [];
   for (let d = 1; d <= last; d++) {
     result.push(`${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
@@ -204,7 +213,8 @@ export function currentMonthDates(): string[] {
 
 /** Filter overview data to current month and pad remaining days with zeros. */
 export function padMonth(ov: OverviewPayload): OverviewPayload {
-  const allDates = currentMonthDates();
+  const start = ov.filters.selection.startDate;
+  const allDates = currentMonthDates(start ? new Date(start) : undefined);
 
   const trendMap = new Map(ov.dailyTrend.map((d) => [d.usageDate, d]));
   const compMap = new Map(ov.tokenComposition.map((d) => [d.usageDate, d]));
@@ -214,6 +224,11 @@ export function padMonth(ov: OverviewPayload): OverviewPayload {
     usageDate: date, inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0,
     outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0,
   });
+
+  // The current Worker already aggregates this UTC month. Pad chart axes only.
+  if (ov.filters.selection.range === 'month' && ov.filters.selection.startDate) {
+    return { ...ov, dailyTrend, tokenComposition };
+  }
 
   const monthTrend = dailyTrend.filter((d) => d.estimatedCostUsd > 0);
   const totalCostUsd = arrSum(monthTrend.map((d) => d.estimatedCostUsd));
