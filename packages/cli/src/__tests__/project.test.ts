@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import * as zlib from 'node:zlib';
 import { discoverProjects } from '../project.js';
 
 const mockHomedir = vi.fn();
@@ -46,6 +47,57 @@ afterEach(async () => {
     process.env.KIMI_CODE_HOME = origKimiCodeHome;
   }
   await rm(tmpDir, { recursive: true, force: true });
+});
+
+describe('Codex 项目发现', () => {
+  it('在 CODEX_HOME 查找普通会话、损坏首行后的 cwd 和归档，并去除归档副本', async () => {
+    const codexHome = join(tmpDir, 'custom-codex');
+    vi.stubEnv('CODEX_HOME', codexHome);
+    try {
+      const sessions = join(codexHome, 'sessions', '2026', '11', '09');
+      const archived = join(codexHome, 'archived_sessions');
+      await writeJsonl(sessions, 'active.jsonl', [
+        { type: 'session_meta', payload: { id: 'shared', cwd: 'C:\\work\\active\\', extra: 'X'.repeat(8192) } },
+      ]);
+      await writeJsonl(archived, 'copy.jsonl', [{ type: 'session_meta', payload: { id: 'shared', cwd: '/stale' } }]);
+      await writeJsonl(archived, 'missing.jsonl', [
+        { type: 'session_meta', payload: { id: 'recovered' } },
+        { type: 'turn_context', payload: { cwd: '/work/recovered/' } },
+      ]);
+      await writeFile(join(archived, 'damaged.jsonl'), 'not JSON\nnull\n' + JSON.stringify({ payload: { cwd: '/archive/plain' } }));
+      await writeFile(join(sessions, 'empty.jsonl'), '');
+      const projects = (await discoverProjects({ active: 'Active' })).filter(p => p.sources.includes('codex'));
+      expect(projects).toEqual([
+        { name: 'active', alias: 'Active', sources: ['codex'] },
+        { name: 'plain', alias: undefined, sources: ['codex'] },
+        { name: 'recovered', alias: undefined, sources: ['codex'] },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(typeof zlib.zstdCompressSync !== 'function')('支持两种目录的 zstd 且最多解压项目元数据前缀', async () => {
+    const codexHome = join(tmpDir, 'custom-codex');
+    vi.stubEnv('CODEX_HOME', codexHome);
+    try {
+      const sessions = join(codexHome, 'sessions');
+      const archived = join(codexHome, 'archived_sessions');
+      await writeJsonl(sessions, 'duplicate.jsonl', [{ type: 'session_meta', payload: { id: 'dup', cwd: '/kept' } }]);
+      await mkdir(archived, { recursive: true });
+      const zip = (path: string, content: string) => writeFile(path, zlib.zstdCompressSync(Buffer.from(content)));
+      const meta = (id: string, cwd: string) => JSON.stringify({ type: 'session_meta', payload: { id, cwd } });
+      await zip(join(sessions, 'active.jsonl.zst'), meta('active', '/active-zstd'));
+      await zip(join(archived, 'duplicate.jsonl.zst'), meta('dup', '/stale'));
+      await zip(join(archived, 'archived.jsonl.zst'), `broken first line\n${meta('archived', '/archived-zstd')}\n`);
+      await zip(join(archived, 'large.jsonl.zst'), `${'x'.repeat(3 * 1024 * 1024)}\n${meta('late', '/past-budget')}`);
+      await writeFile(join(archived, 'corrupt.jsonl.zst'), Buffer.alloc(32, 1));
+      const names = (await discoverProjects()).filter(p => p.sources.includes('codex')).map(p => p.name);
+      expect(names).toEqual(['active-zstd', 'archived-zstd', 'kept']);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 // ─── Claude 项目发现 ───

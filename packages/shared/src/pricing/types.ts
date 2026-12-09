@@ -72,6 +72,13 @@ export interface ModelPricing {
   tiers?: PricingTier[];
   /** Overrides applied in ascending effective_from order; earlier dates use the base rates. */
   price_changes?: PriceChange[];
+  /** Codex Ultrafast, relative to Standard for the same context length. */
+  codex_ultrafast?: {
+    available_from: string;
+    multiplier: number;
+    change_at: string;
+    multiplier_after: number;
+  };
 }
 
 /** 一个 provider/product 下的模型集合。 */

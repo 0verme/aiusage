@@ -2,14 +2,15 @@ import { createReadStream } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
-import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import * as zlib from 'node:zlib';
-import { calculateCost, type CostEvidence, type IngestBreakdown, type PricingCatalog } from '@aiusage/shared';
+import { calculateCost, getPricingModelKey, hasOpenAIFastMultiplier, type CostEvidence, type IngestBreakdown, type PricingCatalog } from '@aiusage/shared';
 import { fileModifiedTs, normalizeModelName, runWithConcurrency, resolveProjectFields, type ProjectFields } from './utils.js';
 
 const FILE_CONCURRENCY = 16;
 const MAX_LINE_BYTES = 64 * 1024 * 1024; // 64 MB
-type CodexServiceTier = 'fast' | 'priority' | null;
+const PROJECT_PREFIX_BYTES = 1024 * 1024;
+type CodexServiceTier = 'fast' | 'priority' | 'ultrafast' | 'unpriced' | 'standard';
 
 interface CodexRecord {
   type?: string;
@@ -27,8 +28,12 @@ interface CodexPayload {
   forked_from_id?: string;
   source?: unknown;
   thread_source?: string;
-  service_tier?: string;
-  serviceTier?: string;
+  service_tier?: string | null;
+  serviceTier?: string | null;
+  thread_id?: string;
+  thread_settings?: { service_tier?: string | null; model?: string };
+  response_id?: string;
+  usage?: TokenUsage;
   turn_id?: string;
   started_at?: number;
   info?: {
@@ -62,10 +67,11 @@ interface CodexTotals {
 }
 
 interface CodexFileState {
-  currentModel: string;
   currentRawModel: string;
-  currentServiceTier?: CodexServiceTier;
-  hasServiceTierEvidence: boolean;
+  threadServiceTier?: CodexServiceTier;
+  turnServiceTier?: CodexServiceTier;
+  ledgerSignatures: Set<string>;
+  pendingLedger: Map<string, CodexTotals>;
   projectFields: ProjectFields;
   hasSessionWorkspace: boolean;
   previousTotals?: CodexTotals;
@@ -151,28 +157,101 @@ export async function scanCodexDates(
   );
 }
 
-/** Read Codex JSONL and Zstandard-compressed JSONL archives without buffering whole files. */
-export async function* readCodexSessionLines(filePath: string): AsyncGenerator<string> {
-  const input = createReadStream(filePath);
+/** Stream plain/zstd rollouts. Discovery can stop at a decompressed prefix, even without a newline. */
+export async function* readCodexSessionLines(filePath: string, maxBytes = Infinity): AsyncGenerator<string> {
   let decompressor: ReturnType<typeof zlib.createZstdDecompress> | undefined;
-  let rl: ReturnType<typeof createInterface> | undefined;
-  try {
-    if (filePath.toLowerCase().endsWith('.jsonl.zst')) {
-      if (typeof zlib.createZstdDecompress !== 'function') {
-        throw new Error(
-          'Codex .jsonl.zst archives require Node.js zstd support (Node 22.15+ or 23.8+); refusing to omit compressed sessions.',
-        );
-      }
-      decompressor = zlib.createZstdDecompress();
+  if (filePath.toLowerCase().endsWith('.jsonl.zst')) {
+    if (typeof zlib.createZstdDecompress !== 'function') {
+      throw new Error(
+        'Codex .jsonl.zst archives require Node.js zstd support (Node 22.15+ or 23.8+); refusing to omit compressed sessions.',
+      );
     }
-    const lineInput = decompressor ? input.pipe(decompressor) : input;
-    rl = createInterface({ input: lineInput, crlfDelay: Infinity });
-    for await (const line of rl) yield line;
+    decompressor = zlib.createZstdDecompress();
+  }
+  const input = createReadStream(filePath);
+  if (decompressor) input.on('error', (error) => decompressor.destroy(error));
+  const decoder = new StringDecoder('utf8');
+  let remaining = maxBytes;
+  let partial = '';
+  let overflow = false;
+  try {
+    for await (const chunk of (decompressor ? input.pipe(decompressor) : input) as AsyncIterable<Buffer>) {
+      const prefix = chunk.subarray(0, remaining);
+      remaining -= prefix.length;
+      const lines = decoder.write(prefix).split('\n');
+      const tail = lines.pop()!;
+      if (lines.length) {
+        if (!overflow) yield partial + lines[0];
+        for (let i = 1; i < lines.length; i++) yield lines[i];
+        partial = '';
+        overflow = false;
+      }
+      if (!overflow) {
+        partial += tail;
+        if (partial.length > MAX_LINE_BYTES) {
+          partial = '';
+          overflow = true;
+        }
+      }
+      if (remaining === 0) return; // Never parse a potentially truncated last record.
+    }
+    if (!overflow && partial) yield partial + decoder.end();
   } finally {
-    rl?.close();
     input.destroy();
     decompressor?.destroy();
   }
+}
+
+export async function discoverCodexProjects(baseDir = getCodexBaseDir()): Promise<string[]> {
+  const projects = new Set<string>();
+  const sessions = new Set<string>();
+  for (const file of await collectCodexSessionFiles(baseDir)) {
+    let sessionId = codexFileSessionId(file);
+    let cwd: string | undefined;
+    try {
+      for await (const line of readCodexSessionLines(file, PROJECT_PREFIX_BYTES)) {
+        const record = parseRecord(line);
+        const payload = record?.payload;
+        if (!payload) continue;
+        const path = nonEmptyString(payload.cwd);
+        if (record.type === 'session_meta') {
+          sessionId = nonEmptyString(payload.id) ?? sessionId;
+          if (path) {
+            cwd = path;
+            break;
+          }
+        }
+        cwd ??= path;
+      }
+    } catch {
+      // Discovery is best effort; usage scans still fail closed on unreadable compressed files.
+      continue;
+    }
+    if (!cwd || sessions.has(sessionId)) continue;
+    const { projectDisplay } = resolveProjectFields(cwd);
+    if (projectDisplay === 'unknown') continue;
+    sessions.add(sessionId);
+    projects.add(projectDisplay);
+  }
+  return [...projects];
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function parseRecord(line: string): CodexRecord | undefined {
+  if (!line || Buffer.byteLength(line) > MAX_LINE_BYTES) return undefined;
+  try {
+    const record = JSON.parse(line);
+    return record && typeof record === 'object' ? record : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function codexFileSessionId(path: string): string {
+  return basename(path).replace(/\.jsonl(?:\.zst)?$/i, '');
 }
 
 export async function collectCodexSessionFiles(baseDir: string): Promise<string[]> {
@@ -197,12 +276,12 @@ async function processCodexFile(
 ): Promise<CodexUsageEvent[]> {
   const events: CodexUsageEvent[] = [];
   try {
-    const fileSessionId = basename(filePath).replace(/\.jsonl(?:\.zst)?$/i, '');
+    const fileSessionId = codexFileSessionId(filePath);
     const fallbackTs = await fileModifiedTs(filePath);
     const state: CodexFileState = {
-      currentModel: 'unknown',
       currentRawModel: 'unknown',
-      hasServiceTierEvidence: false,
+      ledgerSignatures: new Set(),
+      pendingLedger: new Map(),
       projectFields: { project: 'unknown', projectDisplay: 'unknown' },
       hasSessionWorkspace: false,
       waitingForChildTurn: false,
@@ -211,22 +290,25 @@ async function processCodexFile(
     };
 
     for await (const line of readCodexSessionLines(filePath)) {
-      if (!line) continue;
-
-      // 大行保护
-      if (Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
-
-      let record: CodexRecord;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        continue;
-      }
-
-      const payload = record.payload;
+      const record = parseRecord(line);
+      const payload = record?.payload;
       if (!payload) continue;
       const payloadModel = extractCodexModel(payload);
       const isTokenCount = record.type === 'event_msg' && payload.type === 'token_count';
+      const owner = nonEmptyString(payload.thread_id);
+      if (record.type === 'event_msg' && payload.type === 'thread_settings_applied') {
+        const threadId = state.forkedChildSessionId ?? state.sessionIdFromMeta;
+        if (owner && threadId && owner !== threadId) continue;
+        if (state.waitingForChildTurn && owner !== state.forkedChildSessionId) continue;
+        if (payload.thread_settings) {
+          // This is a snapshot, not a patch. Omitted/null clears the thread setting.
+          state.threadServiceTier = parseServiceTier(payload.thread_settings.service_tier);
+          state.turnServiceTier = undefined;
+          const model = nonEmptyString(payload.thread_settings.model);
+          if (model && model !== '<synthetic>') state.currentRawModel = model;
+        }
+        continue;
+      }
 
       // 子会话文件会先复制父会话历史。保持 child 的 workspace/session 状态，
       // 直到能确定自己的 turn_context，再开始计数。
@@ -252,9 +334,9 @@ async function processCodexFile(
       }
 
       if (record.type === 'session_meta') {
-        const sessionId = payload.id?.trim();
+        const sessionId = nonEmptyString(payload.id);
         if (sessionId) state.sessionIdFromMeta = sessionId;
-        const forkParent = payload.forked_from_id?.trim() ?? forkParentFromSource(payload.source);
+        const forkParent = nonEmptyString(payload.forked_from_id) ?? forkParentFromSource(payload.source);
         if (forkParent) {
           const repeatedActiveChild = !state.waitingForChildTurn
             && Boolean(sessionId)
@@ -270,110 +352,78 @@ async function processCodexFile(
             state.childIsUserFork = payload.thread_source === 'user';
           }
         }
-        if (payload.cwd) {
-          state.projectFields = resolveProjectFields(payload.cwd, projectAliases);
+        const cwd = nonEmptyString(payload.cwd);
+        if (cwd) {
+          state.projectFields = resolveProjectFields(cwd, projectAliases);
           state.hasSessionWorkspace = true;
         }
         continue;
       }
 
       if (record.type === 'turn_context') {
-        const tier = readServiceTier(payload);
-        state.currentServiceTier = tier?.serviceTier ?? undefined;
-        state.hasServiceTierEvidence = tier !== undefined;
-        if (payloadModel && payloadModel !== '<synthetic>') {
-          state.currentRawModel = payloadModel;
-          state.hasServiceTierEvidence ||= modelNameHasServiceTier(payloadModel);
-          state.currentModel = applyCodexServiceTier(normalizeModelName(payloadModel), state.currentServiceTier);
-        }
-        if (payload.cwd && !state.hasSessionWorkspace) {
-          state.projectFields = resolveProjectFields(payload.cwd, projectAliases);
+        state.turnServiceTier = readServiceTier(payload);
+        if (payloadModel && payloadModel !== '<synthetic>') state.currentRawModel = payloadModel;
+        const cwd = nonEmptyString(payload.cwd);
+        if (cwd && !state.hasSessionWorkspace) {
+          state.projectFields = resolveProjectFields(cwd, projectAliases);
         }
         continue;
       }
 
-      if (!isTokenCount) continue;
+      const ledger = record.type === 'token_usage_record';
+      if (!ledger && !isTokenCount) continue;
+      if (ledger && owner && state.sessionIdFromMeta && owner !== state.sessionIdFromMeta) continue;
+      const parsedTs = parseTimestamp(record.timestamp);
+      const recordedTs = /T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(record.timestamp ?? '') ? parsedTs : null;
+      const ts = parsedTs ?? fallbackTs;
+      if (!ts) continue;
+      const rawModel = payloadModel && payloadModel !== '<synthetic>' ? payloadModel : state.currentRawModel;
+      const tier = readServiceTier(payload) ?? parseServiceTier(payloadModel?.match(TIER_SUFFIX)?.[0].slice(1))
+        ?? state.turnServiceTier ?? state.threadServiceTier;
+      if (ledger) {
+        if (!payload.usage) continue;
+        // The producer writes one request delta in `usage`. Its turn/thread rollups
+        // are independent counters, not a baseline for legacy token_count.
+        const tokens = totalsFromUsage(payload.usage);
+        if (!totalsSum(tokens)) continue;
+        const scope = owner ?? state.sessionIdFromMeta ?? fileSessionId;
+        const responseId = nonEmptyString(payload.response_id);
+        const signature = responseId
+          ? `codex|${scope}|response|${responseId}`
+          : `codex|${scope}|anonymous|${payload.turn_id ?? ''}|${ts.getTime()}|${tokenKey(tokens)}`;
+        // A retried/replayed response can have a repeated token_count too; use
+        // it as mirror evidence again, but do not emit a second charge.
+        state.pendingLedger.set(signature, tokens);
+        if (state.ledgerSignatures.has(signature)) continue;
+        state.ledgerSignatures.add(signature);
+        const event = buildCodexEvent(tokens, rawModel, tier, signature, ts, recordedTs, state.projectFields, pricingCatalog);
+        if (event) events.push(event);
+        continue;
+      }
+
       const info = payload.info;
       if (!info?.total_token_usage && !info?.last_token_usage) continue;
-
-      const requestTier = readServiceTier(payload);
-      if (requestTier) {
-        state.currentServiceTier = requestTier.serviceTier ?? undefined;
-        state.hasServiceTierEvidence = true;
-        state.currentModel = applyCodexServiceTier(normalizeModelName(state.currentRawModel), state.currentServiceTier);
-      }
-
-      if (payloadModel && payloadModel !== '<synthetic>') {
-        state.currentRawModel = payloadModel;
-        state.hasServiceTierEvidence ||= modelNameHasServiceTier(payloadModel);
-        state.currentModel = applyCodexServiceTier(normalizeModelName(payloadModel), state.currentServiceTier);
-      }
-      const ts = parseTimestamp(record.timestamp) ?? fallbackTs;
-      if (!ts) continue;
-      const usageDate = toDateKey(ts);
-
+      if (payloadModel && payloadModel !== '<synthetic>') state.currentRawModel = payloadModel;
       const total = info.total_token_usage ? totalsFromUsage(info.total_token_usage) : undefined;
       const last = info.last_token_usage ? totalsFromUsage(info.last_token_usage) : undefined;
       if (shouldSkipInheritedSnapshot(state, info.total_token_usage, total)) continue;
       state.inheritedBaseline = undefined;
       state.inheritedReportedTotal = undefined;
 
-      const parsed = resolveCodexIncrement(total, last, state.previousTotals);
+      const previous = state.previousTotals;
+      const parsed = resolveCodexIncrement(total, last, previous);
+      // Repeated/stale snapshots do not consume ledger evidence for the next real snapshot.
       if (!parsed) continue;
-      if (!parsed.tokens) {
-        state.previousTotals = parsed.nextTotals;
-        continue;
-      }
-      const { tokens, nextTotals } = parsed;
-      const cachedInput = Math.min(tokens.cached, tokens.input);
-      const cacheWriteInput = Math.min(tokens.cacheWrite, Math.max(tokens.input - cachedInput, 0));
-      const nonCachedInput = Math.max(tokens.input - cachedInput - cacheWriteInput, 0);
-      const reasoning = tokens.reasoning;
-      // Codex's output_tokens already includes reasoning_output_tokens. Split
-      // the fields into disjoint buckets so downstream cost and token totals
-      // can safely add them once. Keep the original raw total for provenance.
-      const sourceOutput = tokens.output;
-      const output = Math.max(sourceOutput - reasoning, 0);
-      if (nonCachedInput + cachedInput + cacheWriteInput + output + reasoning === 0) continue;
-      state.previousTotals = nextTotals;
-
-      const dedupScope = state.sessionForkedFromId
-        ?? state.sessionIdFromMeta
-        ?? fileSessionId;
-      const signature = total
-        ? `codex|${dedupScope}|${state.currentModel}|${total.input}|${total.cached}|${total.cacheWrite}|${total.output}|${total.reasoning}`
-        : `codex|${dedupScope}|${state.currentModel}|${ts.getTime()}|${tokens.input}|${tokens.cached}|${tokens.cacheWrite}|${tokens.output}|${tokens.reasoning}`;
-
-      // Tiered Codex models can inherit a project default even when the
-      // historical event omits service_tier. Without event-level evidence,
-      // price at Standard but mark that choice as an estimate.
-      const costEvidence: CostEvidence = state.hasServiceTierEvidence ? 'per_request' : 'assumed_standard';
-      const eventCost = calculateCost('openai', 'codex', state.currentModel, {
-        inputTokens: nonCachedInput,
-        cachedInputTokens: cachedInput,
-        cacheWriteTokens: cacheWriteInput,
-        outputTokens: output,
-        reasoningOutputTokens: reasoning,
-      },
-      { catalog: pricingCatalog, costEvidence },
-      );
-      const eventCostUsd = eventCost.costStatus !== 'unavailable' ? eventCost.estimatedCostUsd : undefined;
-      events.push({
-        usageDate,
-        signature,
-        model: state.currentModel,
-        rawModel: state.currentRawModel,
-        projectFields: { ...state.projectFields },
-        inputTokens: nonCachedInput,
-        cachedInputTokens: cachedInput,
-        cacheWriteTokens: cacheWriteInput,
-        outputTokens: output,
-        sourceOutputTokens: sourceOutput,
-        reasoningOutputTokens: reasoning,
-        costEvidence,
-        costUSD: eventCostUsd,
-        pricingVersion: eventCostUsd !== undefined ? eventCost.pricingVersion : undefined,
-      });
+      state.previousTotals = parsed.nextTotals;
+      const cumulativeDelta = total && (previous ? totalsDelta(total, previous) : total);
+      const tokens = subtractLedgerOverlap(parsed.tokens, last, cumulativeDelta, [...state.pendingLedger.values()]);
+      state.pendingLedger.clear();
+      if (!tokens) continue;
+      const scope = state.sessionForkedFromId ?? state.sessionIdFromMeta ?? fileSessionId;
+      const model = applyCodexServiceTier(normalizeModelName(rawModel), tier);
+      const signature = `codex|${scope}|${model}|${total ? tokenKey(total) : `${ts.getTime()}|${tokenKey(tokens)}`}`;
+      const event = buildCodexEvent(tokens, rawModel, tier, signature, ts, recordedTs, state.projectFields, pricingCatalog);
+      if (event) events.push(event);
     }
   } catch (error) {
     if (filePath.toLowerCase().endsWith('.jsonl.zst')) {
@@ -385,6 +435,75 @@ async function processCodexFile(
     // 文件在扫描期间被移动、归档或损坏时跳过该文件。
   }
   return events;
+}
+
+function tokenKey(tokens: CodexTotals): string {
+  return `${tokens.input}|${tokens.cached}|${tokens.cacheWrite}|${tokens.output}|${tokens.reasoning}`;
+}
+
+function subtractLedgerOverlap(
+  increment: CodexTotals | undefined,
+  last: CodexTotals | undefined,
+  cumulativeDelta: CodexTotals | undefined,
+  pending: CodexTotals[],
+): CodexTotals | undefined {
+  if (!increment || !pending.length) return increment;
+  // The persistence order is response record -> legacy snapshot. For last
+  // usage, require equal buckets, not just an equal total_tokens. Spending-only
+  // requests can advance the cumulative total but leave last usage unchanged.
+  if (last && pending.some(request => totalsEqual(request, last))) return undefined;
+  if (last && !cumulativeDelta) return increment;
+  // Walk the newest observations first. Some earlier spending-only requests
+  // may not be reflected in this snapshot at all.
+  let remainder = cumulativeDelta ?? increment;
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const difference = totalsDelta(remainder, pending[i]);
+    if (!difference) break;
+    remainder = difference;
+  }
+  // For legacy last-usage records, only override a mismatch when all of the
+  // cumulative increase is explained; otherwise preserve the original last.
+  return last && totalsSum(remainder) > 0 ? increment : remainder;
+}
+
+function buildCodexEvent(
+  tokens: CodexTotals,
+  rawModel: string,
+  tier: CodexServiceTier | undefined,
+  signature: string,
+  ts: Date,
+  recordedTs: Date | null,
+  projectFields: ProjectFields,
+  catalog?: PricingCatalog,
+): CodexUsageEvent | undefined {
+  const cachedInput = Math.min(tokens.cached, tokens.input);
+  const cacheWriteInput = Math.min(tokens.cacheWrite, tokens.input - cachedInput);
+  const inputTokens = tokens.input - cachedInput - cacheWriteInput;
+  // The Responses API includes reasoning in output. Store the two buckets disjointly.
+  const reasoning = Math.min(tokens.reasoning, tokens.output);
+  const outputTokens = tokens.output - reasoning;
+  if (!tokens.input && !tokens.output) return undefined;
+  const model = applyCodexServiceTier(normalizeModelName(rawModel), tier);
+  const lacksPriceEvidence = (!recordedTs && /-ultrafast$/i.test(model))
+    || (/-(?:fast|priority)$/i.test(model) && !hasOpenAIFastMultiplier(getPricingModelKey(model, catalog)));
+  const pricingModel = lacksPriceEvidence ? applyCodexServiceTier(model, 'unpriced') : model;
+  const costEvidence: CostEvidence = pricingModel.endsWith('-codex-unpriced-tier') ? 'unknown'
+    : tier !== undefined || modelNameHasServiceTier(rawModel) ? 'per_request' : 'assumed_standard';
+  const usageDate = toDateKey(ts);
+  const cost = calculateCost('openai', 'codex', pricingModel, {
+    inputTokens,
+    cachedInputTokens: cachedInput,
+    cacheWriteTokens: cacheWriteInput,
+    outputTokens,
+    reasoningOutputTokens: reasoning,
+  }, { catalog, costEvidence, usageDate, usageTime: recordedTs?.getTime() });
+  const costUSD = cost.costStatus !== 'unavailable' ? cost.estimatedCostUsd : undefined;
+  return {
+    usageDate, signature, model: pricingModel, rawModel, projectFields: { ...projectFields },
+    inputTokens, cachedInputTokens: cachedInput, cacheWriteTokens: cacheWriteInput,
+    outputTokens, sourceOutputTokens: tokens.output, reasoningOutputTokens: reasoning,
+    costEvidence, costUSD, pricingVersion: costUSD !== undefined ? cost.pricingVersion : undefined,
+  };
 }
 
 function mergeCodexEvent(
@@ -404,9 +523,12 @@ function mergeCodexEvent(
     existing.sourceOutputTokens = (existing.sourceOutputTokens ?? 0) + event.sourceOutputTokens;
     existing.reasoningOutputTokens += event.reasoningOutputTokens;
     if (existing.costEvidence !== event.costEvidence) existing.costEvidence = 'unknown';
-    if (event.costUSD !== undefined) {
-      existing.costUSD = (existing.costUSD ?? 0) + event.costUSD;
-      existing.pricingVersion = event.pricingVersion;
+    if (existing.costUSD !== undefined && event.costUSD !== undefined) {
+      existing.costUSD += event.costUSD;
+    } else {
+      // A partial sum must never look like the price of the full breakdown.
+      delete existing.costUSD;
+      delete existing.pricingVersion;
     }
     return;
   }
@@ -454,11 +576,11 @@ function clampToken(value: number | undefined): number {
 }
 
 function extractCodexModel(payload: CodexPayload): string | undefined {
-  return payload.model
-    ?? payload.model_name
-    ?? payload.model_info?.slug
-    ?? payload.info?.model
-    ?? payload.info?.model_name;
+  return nonEmptyString(payload.model)
+    ?? nonEmptyString(payload.model_name)
+    ?? nonEmptyString(payload.model_info?.slug)
+    ?? nonEmptyString(payload.info?.model)
+    ?? nonEmptyString(payload.info?.model_name);
 }
 
 function totalsFromUsage(usage: TokenUsage): CodexTotals {
@@ -611,29 +733,34 @@ function uuidV7OrderKey(id: string): string | undefined {
   return parts.join('').toLowerCase();
 }
 
-function readServiceTier(payload: CodexPayload): { serviceTier: CodexServiceTier } | undefined {
-  const value = payload.service_tier
-    ?? payload.serviceTier
-    ?? payload.info?.service_tier
-    ?? payload.info?.serviceTier
-    ?? payload.info?.last_token_usage?.service_tier
-    ?? payload.info?.last_token_usage?.serviceTier
-    ?? payload.info?.total_token_usage?.service_tier
-    ?? payload.info?.total_token_usage?.serviceTier;
-  if (typeof value !== 'string') return undefined;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === 'fast' || normalized === 'priority') return { serviceTier: normalized };
-  if (normalized === 'default' || normalized === 'standard') return { serviceTier: null };
-  return undefined;
+function readServiceTier(payload: CodexPayload): CodexServiceTier | undefined {
+  return parseServiceTier(payload.service_tier ?? payload.serviceTier
+    ?? payload.usage?.service_tier ?? payload.usage?.serviceTier
+    ?? payload.info?.service_tier ?? payload.info?.serviceTier
+    ?? payload.info?.last_token_usage?.service_tier ?? payload.info?.last_token_usage?.serviceTier);
 }
 
-function applyCodexServiceTier(model: string, serviceTier: CodexServiceTier | undefined): string {
-  if (!serviceTier || model.endsWith('-fast') || model.endsWith('-priority')) return model;
-  return `${model}-${serviceTier}`;
+function parseServiceTier(value: unknown): CodexServiceTier | undefined {
+  if (value == null) return undefined;
+  const tier = typeof value === 'string' ? value.trim().toLowerCase() : undefined;
+  if (tier === 'fast' || tier === 'priority' || tier === 'ultrafast') return tier;
+  if (tier === 'standard' || tier === 'default') return 'standard';
+  if (tier === '') return undefined;
+  return 'unpriced';
+}
+
+const TIER_SUFFIX = /-(?:fast|priority|ultrafast)$/i;
+
+function applyCodexServiceTier(model: string, tier: CodexServiceTier | undefined): string {
+  if (!tier) return model;
+  const base = model.replace(TIER_SUFFIX, '');
+  if (tier === 'standard') return base;
+  if (tier === 'unpriced') return `${base}-codex-unpriced-tier`;
+  return `${base}-${tier}`;
 }
 
 function modelNameHasServiceTier(model: string): boolean {
-  return /-(?:fast|priority)$/i.test(model.trim());
+  return TIER_SUFFIX.test(model.trim());
 }
 
 async function walkDir(dir: string, result: string[]): Promise<void> {

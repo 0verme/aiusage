@@ -197,6 +197,8 @@ export interface CalculateCostOptions {
   requestCount?: number;
   /** ISO usage day for dated SKU rates. If omitted, use today's UTC date for current rates. */
   usageDate?: string;
+  /** Actual request time in Unix milliseconds, never the scan time or file mtime. */
+  usageTime?: number;
   /** Evidence about per-request service tier and aggregation. */
   costEvidence?: import('../types.js').CostEvidence;
 }
@@ -223,13 +225,16 @@ export function calculateCost(
     tokens.outputTokens +
     reasoningTokens;
 
+  const time = options.usageTime !== undefined ? new Date(options.usageTime) : undefined;
+  const timedDay = time && Number.isFinite(time.getTime()) ? time.toISOString().slice(0, 10) : undefined;
+  const observedDay = options.usageDate ?? timedDay;
   const historical = cat.providers[pricingProvider]?.[pricingProduct]?.historical_models?.[model];
-  const match = historical && options.usageDate && options.usageDate >= historical.effective_from
-    && options.usageDate <= historical.effective_to
+  const match = historical && observedDay && observedDay >= historical.effective_from
+    && observedDay <= historical.effective_to
     ? { resolvedModel: model, pricing: historical, normalized: false }
     : resolveModelPricing(cat, pricingProvider, pricingProduct, baseModel);
   const basePricing = match?.pricing;
-  const usageDay = options.usageDate ?? ((basePricing?.effective_from || basePricing?.price_changes?.length)
+  const usageDay = observedDay ?? ((basePricing?.effective_from || basePricing?.price_changes?.length)
     ? new Date().toISOString().slice(0, 10) : undefined);
   const resolved = match && (!usageDay || !basePricing?.effective_from || usageDay >= basePricing.effective_from)
     ? match : null;
@@ -253,7 +258,11 @@ export function calculateCost(
     };
   }
 
-  if (!resolved || !pricing) {
+  const ultrafastMultiplier = serviceTier === 'ultrafast' && resolved && !resolved.normalized
+    ? getCodexUltrafastMultiplier(pricing?.codex_ultrafast, options, timedDay)
+    : undefined;
+  if (!resolved || !pricing || serviceTier === 'unpriced'
+    || (serviceTier === 'ultrafast' && ultrafastMultiplier === undefined)) {
     return {
       estimatedCostUsd: 0,
       costStatus: 'unavailable',
@@ -265,11 +274,12 @@ export function calculateCost(
 
   const { resolvedModel, normalized } = resolved;
   let costStatus: CostStatus = normalized || pricing.force_estimated
-    || (!options.usageDate && pricing.price_changes?.length) ? 'estimated' : 'exact';
+    || (!observedDay && pricing.price_changes?.length) ? 'estimated' : 'exact';
+  if (serviceTier === 'ultrafast' && !timedDay) costStatus = 'estimated';
   if (options.costEvidence === 'assumed_standard' || options.costEvidence === 'unknown') {
     costStatus = 'estimated';
   }
-  if (pricingProvider === 'openai' && serviceTier
+  if (pricingProvider === 'openai' && (serviceTier === 'fast' || serviceTier === 'priority')
     && !(serviceTier === 'fast' ? OPENAI_FAST_MULTIPLIERS : OPENAI_PRIORITY_MULTIPLIERS)[resolvedModel]) {
     costStatus = 'estimated';
   }
@@ -321,7 +331,8 @@ export function calculateCost(
   // 折算 currency → USD
   raw = toUsd(raw, pricing.currency, cat);
 
-  const finalCost = raw * getServiceTierMultiplier(pricingProvider, pricingProduct, resolvedModel, serviceTier);
+  const finalCost = raw * (ultrafastMultiplier
+    ?? getServiceTierMultiplier(pricingProvider, pricingProduct, resolvedModel, serviceTier));
 
   return {
     estimatedCostUsd: Math.round(finalCost * 10000) / 10000,
@@ -334,6 +345,32 @@ export function calculateCost(
     sourceUrl: pricing.source_url,
     checkedAt: pricing.checked_at,
   };
+}
+
+function getCodexUltrafastMultiplier(
+  rate: ModelPricing['codex_ultrafast'],
+  { usageTime, usageDate, costEvidence }: CalculateCostOptions,
+  timedDay: string | undefined,
+): number | undefined {
+  if (!rate || costEvidence === 'unknown' || costEvidence === 'assumed_standard') return undefined;
+  const cutover = Date.parse(rate.change_at);
+  if (usageTime !== undefined) {
+    if (!timedDay || timedDay < rate.available_from) return undefined;
+    return usageTime < cutover ? rate.multiplier : rate.multiplier_after;
+  }
+
+  // A device-local date with no offset is not a Pacific day. Use it only when
+  // every possible instant in UTC−12..UTC+14 falls on the same side of the cutover.
+  if (!usageDate || !/^\d{4}-\d{2}-\d{2}$/.test(usageDate)) return undefined;
+  const midnight = new Date(`${usageDate}T00:00:00Z`);
+  if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== usageDate) return undefined;
+  const hour = 3_600_000;
+  const earliest = midnight.getTime() - 14 * hour;
+  const end = midnight.getTime() + 36 * hour;
+  if (earliest < Date.parse(rate.available_from)) return undefined;
+  if (end <= cutover) return rate.multiplier;
+  if (earliest >= cutover) return rate.multiplier_after;
+  return undefined;
 }
 
 /** Whether OpenAI publishes a separate Fast/Priority rate for this SKU. */

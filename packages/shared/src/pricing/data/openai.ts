@@ -1,5 +1,13 @@
 import type { ProductPricing } from '../types.js';
 
+// Model pages below and the 2026-11-17 OpenAI API launch changelog.
+const gpt62Ultrafast = {
+  available_from: '2026-11-17',
+  multiplier: 3,
+  change_at: '2027-03-01T00:00:00-08:00', // midnight Pacific (PST)
+  multiplier_after: 6,
+};
+
 /**
  * OpenAI（Codex / GPT 系列）。
  * 单价 USD / 1M tokens。来源：
@@ -96,10 +104,11 @@ export const openai: Record<string, ProductPricing> = {
       },
 
       'gpt-6.2-astra': {
+        codex_ultrafast: gpt62Ultrafast,
         exact_model_only: true,
         currency: 'USD',
         source_url: 'https://developers.openai.com/api/docs/models/gpt-6.2-astra',
-        checked_at: '2026-11-22',
+        checked_at: '2026-12-09',
         notes: 'Fast mode is 2x Standard. Prompts over 272K input tokens use long-context rates for the full request; 30m cache-write rate is used because local Codex logs do not retain cache TTL.',
         input_per_million: 8,
         cached_input_per_million: 0.4,
@@ -111,10 +120,11 @@ export const openai: Record<string, ProductPricing> = {
         ],
       },
       'gpt-6.2-sol': {
+        codex_ultrafast: gpt62Ultrafast,
         exact_model_only: true,
         currency: 'USD',
         source_url: 'https://developers.openai.com/api/docs/models/gpt-6.2-sol',
-        checked_at: '2026-11-22',
+        checked_at: '2026-12-09',
         notes: 'Fast mode is 2x Standard. Prompts over 272K input tokens use long-context rates for the full request; 30m cache-write rate is used because local Codex logs do not retain cache TTL.',
         input_per_million: 2,
         cached_input_per_million: 0.1,

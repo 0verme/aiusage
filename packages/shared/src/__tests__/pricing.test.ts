@@ -435,6 +435,50 @@ describe('Fast 模式白名单', () => {
   });
 });
 
+describe('Codex GPT-6.2 Ultrafast 历史定价', () => {
+  const tokens = {
+    inputTokens: 200_000, cachedInputTokens: 70_000, cacheWriteTokens: 2_001,
+    outputTokens: 90_000, reasoningOutputTokens: 10_000,
+  };
+  const boundary = Date.parse('2027-03-01T08:00:00.000Z');
+
+  it.each(['gpt-6.2-astra', 'gpt-6.2-sol'])('%s 先择上下文档，再按请求时间切换 3× / 6×', model => {
+    // 272001 inputs => long-context rates on all token buckets (incl. reasoning).
+    const baseAstra = 0.2 * 16 + 0.07 * 0.8 + 0.002001 * 20 + 0.1 * 60;
+    const baseSol = 0.2 * 4 + 0.07 * 0.2 + 0.002001 * 5 + 0.1 * 15;
+    const base = model.endsWith('astra') ? baseAstra : baseSol;
+    for (const [usageTime, multiplier] of [[boundary - 1, 3], [boundary, 6], [boundary + 1, 6]]) {
+      expect(calculateCost('openai', 'codex', `${model}-ultrafast`, tokens, { usageTime })).toMatchObject({
+        resolvedModel: model, matchedTierIndex: 1, costStatus: 'exact',
+        estimatedCostUsd: Math.round(base * multiplier * 10_000) / 10_000,
+        sourceUrl: `https://developers.openai.com/api/docs/models/${model}`,
+        checkedAt: '2026-12-09',
+        pricingIdentity: { canonical: { model, serviceTier: 'ultrafast' } },
+      });
+    }
+  });
+
+  it('只在设备日可唯一确定档位时允许按日估计，不用当前时间或未知来源推断', () => {
+    const price = (options = {}) => calculateCost('openai', 'codex', 'gpt-6.2-sol-ultrafast', tokens, options);
+    const known = price({ usageDate: '2027-02-27' });
+    expect(known.costStatus).toBe('estimated');
+    expect(known.estimatedCostUsd).toBeCloseTo(price({ usageTime: boundary - 1 }).estimatedCostUsd, 4);
+    expect(price({ usageDate: '2027-03-02' }).estimatedCostUsd).toBeCloseTo(price({ usageTime: boundary }).estimatedCostUsd, 4);
+    for (const options of [{}, { usageDate: '2027-02-28' }, { usageDate: '2027-03-01' }, { usageDate: '2027-02-30' },
+      { usageTime: NaN }, { usageTime: Date.parse('2026-11-16T23:59:59Z') },
+      { usageTime: boundary, costEvidence: 'assumed_standard' }, { usageTime: boundary, costEvidence: 'unknown' }]) {
+      expect(price(options)).toMatchObject({ costStatus: 'unavailable', isFree: false });
+    }
+  });
+
+  it('未知 tier、未经核验的 SKU 和变体不继承 Ultrafast 价格', () => {
+    for (const model of ['gpt-6.1-sol-ultrafast', 'gpt-6.2-sol-preview-ultrafast', 'gpt-6.2-sol-codex-unpriced-tier']) {
+      expect(calculateCost('openai', 'codex', model, tokens, { usageTime: boundary }).costStatus).toBe('unavailable');
+    }
+    expect(calculateCost('openai-codex', 'pi', 'gpt-6.2-sol-ultrafast', tokens, { usageTime: boundary }).costStatus).toBe('unavailable');
+  });
+});
+
 // ─── 多币种折算 ───
 
 describe('多币种折算', () => {

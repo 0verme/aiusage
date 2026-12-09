@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-09-evidence-v1",
+  "version": "2026-12-09-codex-ultrafast-v1",
   "fx": {
     "CNY": 7.2
   },
@@ -326,10 +326,16 @@
             ]
           },
           "gpt-6.2-astra": {
+            "codex_ultrafast": {
+              "available_from": "2026-11-17",
+              "multiplier": 3,
+              "change_at": "2027-03-01T00:00:00-08:00",
+              "multiplier_after": 6
+            },
             "exact_model_only": true,
             "currency": "USD",
             "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
-            "checked_at": "2026-11-22",
+            "checked_at": "2026-12-09",
             "notes": "Fast mode is 2x Standard. Prompts over 272K input tokens use long-context rates for the full request; 30m cache-write rate is used because local Codex logs do not retain cache TTL.",
             "input_per_million": 8,
             "cached_input_per_million": 0.4,
@@ -352,10 +358,16 @@
             ]
           },
           "gpt-6.2-sol": {
+            "codex_ultrafast": {
+              "available_from": "2026-11-17",
+              "multiplier": 3,
+              "change_at": "2027-03-01T00:00:00-08:00",
+              "multiplier_after": 6
+            },
             "exact_model_only": true,
             "currency": "USD",
             "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
-            "checked_at": "2026-11-22",
+            "checked_at": "2026-12-09",
             "notes": "Fast mode is 2x Standard. Prompts over 272K input tokens use long-context rates for the full request; 30m cache-write rate is used because local Codex logs do not retain cache TTL.",
             "input_per_million": 2,
             "cached_input_per_million": 0.1,
