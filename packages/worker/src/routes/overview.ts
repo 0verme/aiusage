@@ -12,6 +12,7 @@ import {
 	canonicalizeProvider,
 	displayModelName,
 	type OverviewComparisonPayload,
+	type ProviderDailyTrendItem,
 } from "@aiusage/shared";
 import {
 	canonicalModelValue,
@@ -264,7 +265,8 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
         b.usage_date,
         ${PROVIDER_SQL} AS provider,
         b.model,
-        COALESCE(SUM(b.estimated_cost_usd), 0) AS estimated_cost_usd
+        COALESCE(SUM(b.estimated_cost_usd), 0) AS estimated_cost_usd,
+        MAX(CASE WHEN ${PRICED_ROW_SQL} THEN 0 ELSE 1 END) AS has_unknown_cost
       FROM daily_usage_breakdown b
       ${where.whereClause}
       GROUP BY b.usage_date, ${PROVIDER_SQL}, b.model
@@ -276,6 +278,7 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
 				provider: string;
 				model?: string;
 				estimated_cost_usd: number;
+				has_unknown_cost: number;
 			}>(),
 		prepareQuery(env, `
       SELECT
@@ -815,12 +818,10 @@ export function mergeProviderTrendRows(
 		provider: string;
 		model?: string;
 		estimated_cost_usd: number;
+		has_unknown_cost: number;
 	}>,
-): Array<{ usageDate: string; provider: string; estimatedCostUsd: number }> {
-	const merged = new Map<
-		string,
-		{ usageDate: string; provider: string; estimatedCostUsd: number }
-	>();
+): ProviderDailyTrendItem[] {
+	const merged = new Map<string, ProviderDailyTrendItem>();
 	for (const row of rows) {
 		const provider = canonicalizeProvider({
 			provider: row.provider,
@@ -830,11 +831,13 @@ export function mergeProviderTrendRows(
 		const existing = merged.get(key);
 		if (existing) {
 			existing.estimatedCostUsd += Number(row.estimated_cost_usd ?? 0);
+			existing.hasUnknownCost ||= row.has_unknown_cost === 1;
 		} else {
 			merged.set(key, {
 				usageDate: row.usage_date,
 				provider,
 				estimatedCostUsd: Number(row.estimated_cost_usd ?? 0),
+				hasUnknownCost: row.has_unknown_cost === 1,
 			});
 		}
 	}

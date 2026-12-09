@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, type ComponentProps } from 'react';
 import {
   Bar, BarChart, CartesianGrid, ResponsiveContainer, XAxis, YAxis,
 } from 'recharts';
@@ -13,6 +13,30 @@ import { EmptyState, ChartLegend } from './chart-helpers';
 import { useIsDark } from '../hooks/use-dark';
 import type { CurrencyMode } from '../hooks/use-cny-rate';
 
+export function CostTrendTooltipContent({ active, label, payload, currency = 'auto', unknownProviders }: Pick<
+  ComponentProps<typeof ChartTooltipContent>, 'active' | 'payload' | 'label'
+> & { currency?: CurrencyMode; unknownProviders?: ReadonlySet<string> }) {
+  if (!active || !payload?.length) return null;
+  const items = payload.flatMap((item) => {
+    const amount = typeof item.value === 'number' && Number.isFinite(item.value) ? item.value : null;
+    const incomplete = unknownProviders?.has(String(item.dataKey ?? item.name));
+    if (amount === 0 && !incomplete) return [];
+    return [{ item, amount: amount === 0 ? null : amount, incomplete }];
+  }).sort((a, b) => a.amount === b.amount ? 0 : (b.amount ?? -Infinity) - (a.amount ?? -Infinity));
+
+  return (
+    <ChartTooltipContent
+      active={active}
+      label={label}
+      labelFormatter={longDate}
+      payload={items.map(({ item, amount, incomplete }) => ({
+        ...item,
+        value: amount === null ? 'N/A' : `${formatUsdFull(amount, currency)}${incomplete ? ' + N/A' : ''}`,
+      }))}
+    />
+  );
+}
+
 export function CostTrendChart({
   data,
   providerTrend,
@@ -23,12 +47,11 @@ export function CostTrendChart({
   currency?: CurrencyMode;
 }) {
   const isDark = useIsDark();
-  if (!data.length) return <EmptyState label="No data" />;
-
-  const { data: pivoted, providers } = useMemo(
+  const { data: pivoted, providers, unknownByDay } = useMemo(
     () => pivotProviderTrend(data, providerTrend),
     [data, providerTrend],
   );
+  if (!data.length) return <EmptyState label="No data" />;
 
   const barW = data.length <= 7 ? 94 : data.length <= 30 ? 47 : 20;
   const fallback = getChartColors(isDark);
@@ -54,14 +77,17 @@ export function CostTrendChart({
               tickLine={false} axisLine={false} width={48} tickMargin={8}
               tickFormatter={(v) => formatUsd(Number(v), currency)} className="fill-slate-400 dark:fill-slate-500" fontSize={11}
             />
-            <ChartTooltip
+            <ChartTooltip<number, string>
               cursor={{ fill: isDark ? 'rgba(51,65,85,0.3)' : '#f8fafc' }}
-              content={
-                <ChartTooltipContent
-                  labelFormatter={longDate}
-                  formatter={(v) => formatUsdFull(Number(v), currency)}
+              content={({ active, label, payload }) => (
+                <CostTrendTooltipContent
+                  active={active}
+                  label={label}
+                  payload={payload}
+                  currency={currency}
+                  unknownProviders={unknownByDay.get(String(label))}
                 />
-              }
+              )}
             />
             {providers.map((p, i) => (
               <Bar

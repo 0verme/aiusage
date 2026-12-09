@@ -24,14 +24,15 @@ describe('provider canonical aggregation', () => {
     ]);
   });
 
-  it('merges aliases and model-driven gateway providers in the daily trend', () => {
+  it('keeps unknown-cost provenance when merging providers without changing totals', () => {
     expect(mergeProviderTrendRows([
-      { usage_date: '2026-08-20', provider: 'openai', model: 'gpt-5.6', estimated_cost_usd: 10 },
-      { usage_date: '2026-08-20', provider: 'openai-codex', model: 'gpt-5.6-sol', estimated_cost_usd: 5 },
-      { usage_date: '2026-08-20', provider: 'opencode-go', model: 'deepseek-v4-flash', estimated_cost_usd: 2 },
+      { usage_date: '2026-08-20', provider: 'openai', model: 'gpt-5.6', estimated_cost_usd: 10, has_unknown_cost: 0 },
+      { usage_date: '2026-08-20', provider: 'openai-codex', model: 'gpt-5.6-sol', estimated_cost_usd: 5, has_unknown_cost: 0 },
+      { usage_date: '2026-08-20', provider: 'openai-codex', model: 'unknown', estimated_cost_usd: 0, has_unknown_cost: 1 },
+      { usage_date: '2026-08-20', provider: 'opencode-go', model: 'deepseek-v4-flash', estimated_cost_usd: 2, has_unknown_cost: 0 },
     ])).toEqual([
-      { usageDate: '2026-08-20', provider: 'deepseek', estimatedCostUsd: 2 },
-      { usageDate: '2026-08-20', provider: 'openai', estimatedCostUsd: 15 },
+      { usageDate: '2026-08-20', provider: 'deepseek', estimatedCostUsd: 2, hasUnknownCost: false },
+      { usageDate: '2026-08-20', provider: 'openai', estimatedCostUsd: 15, hasUnknownCost: true },
     ]);
   });
 
@@ -212,6 +213,9 @@ describe('overview response contract', () => {
     ]));
     expect(queries.every((sql) => sqlUtf8Bytes(sql) < MAX_DASHBOARD_QUERY_BYTES)).toBe(true);
     expect(queries.some((sql) => sql.includes('snapshot_complete'))).toBe(true);
+    expect(queries.find((sql) => sql.includes('AS has_unknown_cost'))).toContain(
+      "MAX(CASE WHEN b.cost_status != 'unavailable' AND b.cost_source != 'legacy_unknown' THEN 0 ELSE 1 END)",
+    );
     expect(body.costCoverage).toMatchObject({
       totalTokens: 0,
       coveragePercent: 100,

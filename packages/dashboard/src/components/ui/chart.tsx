@@ -51,9 +51,12 @@ export function ChartContainer({
 
 export const ChartTooltip = Tooltip;
 
+type TooltipRow = Pick<NonNullable<TooltipProps<number, string>['payload']>[number],
+  'dataKey' | 'name' | 'color' | 'stroke'> & { value?: number | string };
+
 interface ChartTooltipContentProps extends React.HTMLAttributes<HTMLDivElement> {
   active?: TooltipProps<number, string>['active'];
-  payload?: TooltipProps<number, string>['payload'];
+  payload?: TooltipRow[];
   label?: TooltipProps<number, string>['label'];
   hideLabel?: boolean;
   indicator?: 'dot' | 'line';
