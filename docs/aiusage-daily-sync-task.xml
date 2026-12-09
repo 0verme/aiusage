@@ -1,7 +1,7 @@
-<?xml version="1.0" encoding="UTF-16"?>
+<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Daily AIUsage sync - uploads today's usage (incl. Antigravity tokens) to aiusage.0verme7753.workers.dev</Description>
+    <Description>AIUsage T+1 sync with bounded catch-up (do not upload today's unfinished data)</Description>
     <URI>\AIUsage Daily Sync</URI>
   </RegistrationInfo>
   <Triggers>
@@ -15,7 +15,7 @@
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>jiajiahe\sakur</UserId>
+      <UserId>REPLACE_WITH_YOUR_WINDOWS_ACCOUNT</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -41,9 +41,9 @@
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>D:\nodejs\aiusage.cmd</Command>
-      <Arguments>sync --yesterday</Arguments>
-      <WorkingDirectory>C:\Users\sakur</WorkingDirectory>
+      <Command>C:\Program Files\nodejs\node.exe</Command>
+      <Arguments>"C:\AIUsage\packages\cli\dist\daily-sync.js" -- --scheduled closed --yesterday --managed-log</Arguments>
+      <WorkingDirectory>C:\AIUsage</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>

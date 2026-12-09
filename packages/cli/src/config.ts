@@ -1,6 +1,8 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import type { ScheduledCheckpoint } from './scheduled-sync.js';
 
 export interface SyncTarget {
   name: string;
@@ -8,6 +10,7 @@ export interface SyncTarget {
   siteId?: string;
   deviceToken?: string;
   lastSuccessfulUploadAt?: string;
+  scheduledSync?: ScheduledCheckpoint;
 }
 
 export interface AIUsageConfig {
@@ -92,9 +95,27 @@ export async function readConfig(): Promise<AIUsageConfig> {
   }
 }
 
+export async function resolveConfigPath(): Promise<string> {
+  try {
+    return await realpath(CONFIG_PATH);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return CONFIG_PATH;
+  }
+}
+
+/** Config read/modify/write callers must hold the CLI lock. Rename keeps readers
+ * and a killed writer from observing a partially-written config. */
 export async function writeConfig(config: AIUsageConfig): Promise<void> {
-  await mkdir(CONFIG_DIR, { recursive: true });
-  await writeFile(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', 'utf-8');
+  const path = await resolveConfigPath();
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true }).catch(() => {});
+  }
 }
 
 export function normalizeServerUrl(value: string): string {

@@ -215,7 +215,7 @@ aiusage enroll \
 
 ### schedule
 
-管理定时同步。macOS 使用 `launchd`，Linux 使用 `cron`。
+管理定时同步。macOS 使用 `launchd`，Linux 使用 `cron`。新任务默认同步今天并补传已结束日期；`schedule on --yesterday` 保留 T+1（只上传已结束日期）。旧任务不会自动更新；Windows、NAS 等外部任务见[迁移指南](https://github.com/0verme/aiusage/blob/main/docs/daily-sync.md)。
 
 ```bash
 aiusage schedule on             # 启用，默认每 5 分钟
@@ -260,7 +260,7 @@ CLI 标志（`--lang`、`--no-emoji`）会覆盖配置值（仅当次生效）�
 
 配置文件：`~/.aiusage/config.json`
 
-同步日志（定时任务启用时）：`~/.aiusage/sync.log`
+新版定时日志：`~/.aiusage/sync-managed.log`（保留一份 `.1`，每份最多 2 MiB）。旧任务迁移前可能仍写入 `sync.log`。
 
 ## 许可证
 

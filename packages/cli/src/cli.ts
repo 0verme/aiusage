@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { hostname } from 'node:os';
+import { dirname, join } from 'node:path';
 import { parseToolSelection, scanDate, scanDates } from './scan.js';
 import { scanAnthropicApiDates } from './scanners/anthropic-admin-api.js';
 import { scanAnthropicCsvDates } from './scanners/anthropic-csv.js';
@@ -12,14 +13,16 @@ import {
   detectDeviceId,
   findTargetOrThrow,
   getConfigPath,
+  getLocalTimezone,
   normalizeServerUrl,
   readConfig,
+  resolveConfigPath,
   setConfigValue,
   upsertTarget,
   writeConfig,
 } from './config.js';
 import { defaultLookbackDays, enrollDevice, fetchHealth, uploadDailyUsage, uploadMemory } from './api.js';
-import { disableSchedule, enableSchedule, getScheduleStatus, parseInterval } from './schedule.js';
+import { disableSchedule, enableSchedule, EXTERNAL_SCHEDULER, getScheduleStatus, parseInterval } from './schedule.js';
 import { runDoctor } from './doctor.js';
 import { getVersion } from './version.js';
 import { discoverProjects } from './project.js';
@@ -30,7 +33,14 @@ import { syncTraeCnUsage } from './trae-sync.js';
 import { syncTraeIntlUsage } from './trae-intl-sync.js';
 import { batchIngestDays } from './sync-batches.js';
 import { processMemoryDates, runMemoryCommand } from './memory-command.js';
-import { planSyncDays, resolveMemoryStageTimeoutMs, withStageTimeout } from './sync-plan.js';
+import { planSyncDays, resolveMemoryStageTimeoutMs } from './sync-plan.js';
+import { calendarDate, planScheduledDates, shiftDate } from './scheduled-sync.js';
+import { withSyncLock } from './sync-lock.js';
+import { SYNC_LOG_NAME, withSyncLog } from './sync-log.js';
+
+async function withCliLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
+  return withSyncLock(await resolveConfigPath(), name, operation);
+}
 
 const argv = process.argv.slice(2);
 const command = argv[0];
@@ -58,7 +68,9 @@ try {
   } else if (command === 'memory') {
     const parsed = parseArgs(argv.slice(1));
     if (parsed.flags.help) return helpForSubcommand('memory');
-    await runMemoryCommand(parsed.flags, parsed.positionals, await readConfig());
+    const run = async () => runMemoryCommand(parsed.flags, parsed.positionals, await readConfig());
+    if (parsed.positionals[0] === 'scan') await withCliLock('memory scan', run);
+    else await run();
   } else if (command === 'health') {
     const parsed = parseArgs(argv.slice(1));
     if (parsed.flags.help) return helpForSubcommand('health');
@@ -66,11 +78,16 @@ try {
   } else if (command === 'enroll') {
     const parsed = parseArgs(argv.slice(1));
     if (parsed.flags.help) return helpForSubcommand('enroll');
-    await runEnroll(parsed.flags);
+    await withCliLock('enroll', () => runEnroll(parsed.flags));
   } else if (command === 'sync') {
     const parsed = parseArgs(argv.slice(1));
     if (parsed.flags.help) return helpForSubcommand('sync');
-    await runSync(parsed.flags, parsed.positionals);
+    await withCliLock('sync', () => {
+      const run = () => runSync(parsed.flags, parsed.positionals);
+      return parsed.flags['managed-log'] === true
+        ? withSyncLog(join(dirname(getConfigPath()), SYNC_LOG_NAME), run)
+        : run();
+    });
   } else if (command === 'trae') {
     const sub = argv[1];
     const parsed = parseArgs(argv.slice(2));
@@ -86,7 +103,7 @@ try {
   } else if (command === 'init') {
     const parsed = parseArgs(argv.slice(1));
     if (parsed.flags.help) return helpForSubcommand('init');
-    await runInit(parsed.flags);
+    await withCliLock('init', () => runInit(parsed.flags));
   } else if (command === 'schedule') {
     const sub = argv[1];
     if (sub === '--help' || sub === '-h') return helpForSubcommand('schedule');
@@ -116,7 +133,7 @@ try {
     else if (sub === 'status' || sub === undefined) await runPricingStatus(parsed.flags);
     else throw new Error(`Unknown subcommand: pricing ${sub}`);
   } else if (command === 'config' && argv[1] === 'set') {
-    await runConfigSet(argv.slice(2));
+    await withCliLock('config set', () => runConfigSet(argv.slice(2)));
   } else if (command === 'project') {
     const sub = argv[1];
     if (sub === 'list') {
@@ -125,7 +142,8 @@ try {
     } else if (sub === undefined) {
       await runProjectList();
     } else if (sub === 'alias') {
-      await runProjectAlias(argv.slice(2));
+      if (argv.length === 2) await runProjectAlias([]);
+      else await withCliLock('project alias', () => runProjectAlias(argv.slice(2)));
     } else {
       const zh = (await readConfig()).lang === 'zh';
       console.error(`${zh ? '未知子命令' : 'Unknown subcommand'}: project ${sub}`);
@@ -137,7 +155,7 @@ try {
   } else if (command === 'import') {
     const parsed = parseArgs(argv.slice(1));
     if (parsed.flags.help) return helpForSubcommand('import');
-    await runImport(parsed.flags, parsed.positionals);
+    await withCliLock('import', () => runImport(parsed.flags, parsed.positionals));
   } else if (command === 'setup') {
     console.log('To deploy the server, clone the repo and run the setup wizard:\n');
     console.log('  git clone https://github.com/0verme/aiusage.git');
@@ -441,20 +459,58 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
   const targets = targetName
     ? [findTargetOrThrow(config, targetName)]
     : allTargets;
-  const pricing = await resolvePricingCatalog(config, { target: targets[0] });
 
-  // ── 日期解析 ──
-  const { dates: targetDates } = resolveDateParams(flags, config);
+  // Anchor local calendar dates once, before any scan or network request.
+  const now = new Date();
+  const today = calendarDate(now);
+  const timezone = getLocalTimezone();
+  const mode = flags.scheduled;
+  const plans = new Map<SyncTarget, ReturnType<typeof planScheduledDates>>();
+  let targetDates: string[] | undefined;
+  if (mode !== undefined) {
+    if (mode !== 'closed' && mode !== 'live') throw new Error('--scheduled must be closed or live');
+    // Explicit --yesterday is accepted only as a downgrade fallback for closed mode.
+    const dateFlags = mode === 'closed' && flags.yesterday === true ? { ...flags, yesterday: false } : flags;
+    if (hasDateSelection(dateFlags)) {
+      throw new Error('--scheduled cannot be combined with explicit dates (except --yesterday in closed mode)');
+    }
+    let initialized = false;
+    for (const target of targets) {
+      if (!target.deviceToken) {
+        console.warn(`跳过 "${target.name}"：未注册（缺少 deviceToken）`);
+        continue;
+      }
+      const plan = planScheduledDates(mode, today, timezone, deviceId, target.scheduledSync);
+      plans.set(target, plan);
+      if (plan.reset) console.warn(`"${target.name}": 定时补传进度不适用于当前设备、时区或日期，重新从昨天开始。`);
+      if (plan.omitted) {
+        const { from, to } = plan.omitted;
+        console.warn(`"${target.name}": 超出自动补传窗口 ${from} ~ ${to}；确认日志完整后可手工 sync --target "${target.name}" --from ${from} --to ${to}。`);
+      }
+      if (plan.initial) {
+        target.scheduledSync = plan.initial;
+        initialized = true;
+      }
+    }
+    if (!plans.size) throw new Error('无已注册的定时同步目标，请先执行 aiusage enroll');
+    if (initialized) await writeConfig(config);
+    targetDates = [...new Set([...plans.values()].flatMap(plan => plan.dates))].sort();
+  } else {
+    targetDates = resolveDateParams(flags, config, now).dates;
+  }
   if (!targetDates) {
     throw new Error('sync --range all 需要明确日期范围，请改用 --from YYYY-MM-DD --to YYYY-MM-DD');
   }
+  const pricing = await resolvePricingCatalog(config, { target: targets[0] });
+  // Catch-up extends token/activity dates but not the optional cloud Memory window.
+  const memoryDates = mode ? targetDates.filter(date => date >= shiftDate(today, -1)) : targetDates;
 
   // 扫描一次，所有 target 共享结果
   console.log(`定价: ${pricing.info.source} ${pricing.info.version}${pricing.info.fetchedAt ? ` (${pricing.info.fetchedAt})` : ''}`);
   for (const warning of pricing.info.warnings ?? []) console.warn(`警告: ${warning}`);
   console.log(`扫描 ${targetDates.length} 天 (${targetDates[0]} ~ ${targetDates[targetDates.length - 1]}) ...`);
 
-  const [results, activityReport, memoryProcess] = await Promise.all([
+  const [tokenStage, activityStage, memoryStage] = await Promise.allSettled([
     runSyncStage(zh ? 'Token 扫描' : 'Token scan', () => scanDates(targetDates, {
       projectAliases: config.projectAliases,
       opencodeDbPaths: config.scanner?.opencodeDbPaths,
@@ -465,8 +521,7 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
       buildActivityReport('all', { dates: targetDates, projectAliases: config.projectAliases }), zh),
     runSyncStage(zh ? 'Memory 处理' : 'Memory processing', () =>
       // Memory 是非核心阶段：既不能无限期拖住上传，也不允许它的失败影响 token 上传。
-      withStageTimeout('Memory', resolveMemoryStageTimeoutMs(), (signal) =>
-        processMemoryDates(targetDates, config, { signal })).catch((error) => {
+      processMemoryDates(memoryDates, config, resolveMemoryStageTimeoutMs()).catch((error) => {
         const reason = error instanceof Error ? error.message : String(error);
         console.warn(zh
           ? `Memory 阶段已跳过（不影响 token 上传）: ${reason}`
@@ -474,6 +529,13 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
         return undefined;
       }), zh),
   ]);
+  const results = settledValue(tokenStage);
+  const activityReport = settledValue(activityStage);
+  const memoryProcess = settledValue(memoryStage);
+  const checkTimezone = () => {
+    if (getLocalTimezone() !== timezone) throw new Error('同步期间系统时区已改变，请重试 / Local time zone changed during sync; retry.');
+  };
+  checkTimezone();
   const visibility = config.privacy?.projectVisibility;
   const resultsByDate = new Map(results.map(result => [result.usageDate, result]));
   const activityByDate = buildActivityPayloadByDate(activityReport.items, visibility);
@@ -508,7 +570,7 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
   const memoryPayload = memoryProcess?.cloudPayload;
   if (allDays.length === 0 && !memoryPayload) {
     console.log('没有可上传的数据。');
-    return;
+    if (!mode) return;
   }
 
   if (allDays.length > 0) {
@@ -521,50 +583,58 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
   // 逐 target 上传
   const uploadResults: Array<{ target: string; daysProcessed: number; costSummary: Record<string, { estimatedCostUsd: number; costStatus: string }> }> = [];
 
+  const failures: string[] = [];
   for (const target of targets) {
     if (!target.deviceToken) {
-      console.log(`跳过 "${target.name}"：未注册（缺少 deviceToken）`);
+      if (!mode) console.log(`跳过 "${target.name}"：未注册（缺少 deviceToken）`);
       continue;
     }
     if (targets.length > 1) {
       console.log(`上传至 "${target.name}" (${target.apiBaseUrl}) ...`);
     }
 
-    const batches = batchIngestDays(allDays);
+    const plan = plans.get(target);
+    const days = plan ? allDays.filter(day => plan.dates.includes(day.usageDate)) : allDays;
+    const batches = batchIngestDays(days);
+    const auth = { siteId: target.siteId, deviceId, deviceAlias: config.deviceAlias, deviceToken: target.deviceToken };
     let totalProcessed = 0;
     const allCostSummary: Record<string, { estimatedCostUsd: number; costStatus: string }> = {};
 
-    for (let i = 0; i < batches.length; i += 1) {
-      const batch = batches[i];
-      if (batches.length > 1) {
-        console.log(`  批次 ${i + 1}/${batches.length}: ${batch[0].usageDate} ~ ${batch[batch.length - 1].usageDate}`);
+    try {
+      for (let i = 0; i < batches.length; i += 1) {
+        checkTimezone();
+        const batch = batches[i];
+        if (batches.length > 1) {
+          console.log(`  批次 ${i + 1}/${batches.length}: ${batch[0].usageDate} ~ ${batch[batch.length - 1].usageDate}`);
+        }
+        const response = await uploadDailyUsage(target.apiBaseUrl, auth, batch);
+        if (plan && response.daysProcessed !== batch.length) throw new Error('服务端未确认完整批次 / Incomplete upload acknowledgement');
+        totalProcessed += response.daysProcessed;
+        Object.assign(allCostSummary, response.costSummary);
       }
-
-      const response = await uploadDailyUsage(
-        target.apiBaseUrl,
-        { siteId: target.siteId, deviceId, deviceAlias: config.deviceAlias, deviceToken: target.deviceToken },
-        batch,
-      );
-      totalProcessed += response.daysProcessed;
-      Object.assign(allCostSummary, response.costSummary);
+      if (memoryPayload && config.memory?.mode === 'cloud') {
+        checkTimezone();
+        await uploadMemory(target.apiBaseUrl, auth, memoryPayload);
+      }
+    } catch (error) {
+      if (!mode) throw error;
+      const message = `"${target.name}": ${error instanceof Error ? error.message : String(error)}`;
+      console.error(message);
+      failures.push(message);
+      continue;
     }
 
-    if (memoryPayload && config.memory?.mode === 'cloud') {
-      await uploadMemory(
-        target.apiBaseUrl,
-        { siteId: target.siteId, deviceId, deviceAlias: config.deviceAlias, deviceToken: target.deviceToken },
-        memoryPayload,
-      );
+    checkTimezone();
+    if (batches.length || memoryPayload) target.lastSuccessfulUploadAt = new Date().toISOString();
+    if (plan) {
+      target.scheduledSync = plan.completed;
+      await writeConfig(config);
     }
-
-    // 更新该 target 的 lastSuccessfulUploadAt
-    target.lastSuccessfulUploadAt = new Date().toISOString();
-
     uploadResults.push({ target: target.name, daysProcessed: totalProcessed, costSummary: allCostSummary });
   }
 
-  // 回写配置（targets 已在循环中被 mutate）
-  await writeConfig(config);
+  if (!mode) await writeConfig(config);
+  if (failures.length) throw new Error(`定时同步失败（下次重试未完成的日期） / Scheduled sync failed: ${failures.join('; ')}`);
 
   console.log(JSON.stringify({
     pricing: pricing.info,
@@ -572,6 +642,11 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
     uploadedDays: allDays.map(day => day.usageDate),
     results: uploadResults,
   }, null, 2));
+}
+
+function settledValue<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
 }
 
 async function runTraeSync(flags: Record<string, string | boolean>, positionals: string[] = []) {
@@ -841,18 +916,22 @@ async function runSchedule(sub: string | undefined, flags: Record<string, string
     const includeToday = flags.yesterday === true ? false : true;
     const { seconds } = parseInterval(every);
     const status = await enableSchedule(seconds, { includeToday });
-    console.log(`定时同步已启用，每 ${status.intervalLabel} 执行一次（${includeToday ? '含今日数据' : '仅上传前一天数据'}）。`);
+    console.log(`定时同步已启用，间隔 ${status.intervalLabel ?? every}（${includeToday ? '含今天和已结束日期' : '仅已结束日期 (T+1)'}，支持补传）。`);
     if (status.path) console.log(`配置: ${status.path}`);
-    console.log(`日志: ~/.aiusage/sync.log`);
+    if (status.logPath) console.log(`日志: ${status.logPath}`);
   } else if (sub === 'off') {
     await disableSchedule();
     console.log('定时同步已关闭。');
   } else {
     const status = await getScheduleStatus();
-    if (status.enabled) {
-      console.log(`状态: 已启用`);
+    if (status.external) {
+      console.log(EXTERNAL_SCHEDULER);
+    } else if (status.enabled) {
+      console.log(`状态: 已配置（是否运行请检查系统调度器）`);
       if (status.intervalLabel) console.log(`间隔: 每 ${status.intervalLabel}`);
-      console.log(`模式: ${status.includeToday === false ? '仅上传前一天' : '含今日'}`);
+      console.log(status.managedMode
+        ? `模式: ${status.managedMode === 'closed' ? '仅已结束日期 (T+1)' : '含今天和已结束日期'}，支持补传`
+        : `模式: 旧配置（${status.includeToday === false ? '仅昨天' : status.includeToday === true ? '含今天' : '未知'}）；请按 docs/daily-sync.md 重新生成`);
       if (status.command) console.log(`命令: ${status.command}`);
       if (status.path) console.log(`配置: ${status.path}`);
       if (status.logPath) console.log(`日志: ${status.logPath}`);
@@ -1030,7 +1109,8 @@ function printHelp(zh = false) {
     ['audit-models [--tool 工具] [--range ...] [--json]', '扫描模型别名并输出 Remaining Unknown Aliases'],
     ['activity [--today] [--range 7d|1m|3m|6m|all] [--detail] [--json]', '本地交互指标'],
     ['memory scan|list|projects|show <project>', '项目工作记忆（默认本地）'],
-    ['sync [--today|--yesterday] [--range 7d|1m|3m|6m]',             '上传用量到服务端'],
+    ['sync [--today|--yesterday|--lookback N] [--range 7d|1m|3m|6m]', '上传用量到服务端'],
+    ['sync --scheduled closed|live [--managed-log]',            '定时同步（补传漏跑日期）'],
     ['trae sync [--edition cn|intl|all] [--since 180]',           '同步 Trae CN/国际版用量'],
     ['scan/report/sync --from YYYY-MM-DD [--to YYYY-MM-DD]',      '指定日期范围（--start/--end 同义）'],
     ['project [list|alias]',                                  '项目管理与别名设置'],
@@ -1047,7 +1127,8 @@ function printHelp(zh = false) {
     ['audit-models [--tool TOOL] [--range ...] [--json]', 'Scan aliases and report Remaining Unknown Aliases'],
     ['activity [--today] [--range 7d|1m|3m|6m|all] [--detail] [--json]', 'Local interaction metrics'],
     ['memory scan|list|projects|show <project>', 'Project work memory (local by default)'],
-    ['sync [--today|--yesterday] [--range 7d|1m|3m|6m]',             'Upload usage to server'],
+    ['sync [--today|--yesterday|--lookback N] [--range 7d|1m|3m|6m]', 'Upload usage to server'],
+    ['sync --scheduled closed|live [--managed-log]',            'Scheduled sync with catch-up'],
     ['trae sync [--edition cn|intl|all] [--since 180]',           'Sync Trae CN/International usage'],
     ['scan/report/sync --from YYYY-MM-DD [--to YYYY-MM-DD]',      'Date range (--start/--end aliases)'],
     ['project [list|alias]',                                 'Project management & aliases'],
@@ -1160,14 +1241,8 @@ function assertNoPositionals(command: string, positionals: string[], zh = false)
     : `${command} does not accept positional arguments: ${value}`);
 }
 
-function localDateKey(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
 function getYesterdayDate(): string {
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  return localDateKey(yesterday);
+  return shiftDate(calendarDate(new Date()), -1);
 }
 
 // ── 通用日期/语言参数解析 ──
@@ -1177,7 +1252,8 @@ interface DateParams {
   range: import('./report.js').ReportRange;
 }
 
-function resolveDateParams(flags: Record<string, string | boolean>, config: { lookbackDays?: number }): DateParams {
+function resolveDateParams(flags: Record<string, string | boolean>, config: { lookbackDays?: number }, now = new Date()): DateParams {
+  const today = calendarDate(now);
   const requestedDate = typeof flags.date === 'string' ? flags.date : undefined;
   // --from/--start 和 --to/--end 互为别名
   const fromDate = typeof flags.from === 'string' ? flags.from : typeof flags.start === 'string' ? flags.start : undefined;
@@ -1190,37 +1266,32 @@ function resolveDateParams(flags: Record<string, string | boolean>, config: { lo
     return { dates: [requestedDate], range: 'today' };
   }
   if (fromDate) {
-    return { dates: buildDateRange(fromDate, toDate ?? getTodayDate()), range: 'all' };
+    return { dates: buildDateRange(fromDate, toDate ?? today), range: 'all' };
   }
   if (flags.today === true) {
-    return { dates: [getTodayDate()], range: 'today' };
+    return { dates: [today], range: 'today' };
   }
   if (flags.yesterday === true) {
-    return { dates: [getYesterdayDate()], range: 'today' };
+    return { dates: [shiftDate(today, -1)], range: 'today' };
   }
   // --range 优先（report 惯用）
   const rangeFlag = flags.range;
   if (typeof rangeFlag === 'string') {
     const range = parseReportRange(rangeFlag);
-    if (range === 'today') return { dates: [getTodayDate()], range };
-    if (range === '7d') return { dates: [...getClosedDates(6), getTodayDate()], range };
-    if (range === '1m') return { dates: [...getClosedDates(29), getTodayDate()], range };
-    if (range === '3m') return { dates: [...getClosedDates(89), getTodayDate()], range };
-    if (range === '6m') return { dates: [...getClosedDates(179), getTodayDate()], range };
+    if (range === 'today') return { dates: [today], range };
+    if (range === '7d') return { dates: getRecentDates(today, 6), range };
+    if (range === '1m') return { dates: getRecentDates(today, 29), range };
+    if (range === '3m') return { dates: getRecentDates(today, 89), range };
+    if (range === '6m') return { dates: getRecentDates(today, 179), range };
     return { range };
   }
   // --lookback
   if (typeof flags.lookback === 'string') {
     const lookbackDays = parsePositiveInt(flags.lookback, '--lookback');
-    const dates = getClosedDates(lookbackDays);
-    dates.push(getTodayDate());
-    return { dates, range: '7d' };
+    return { dates: getRecentDates(today, lookbackDays), range: '7d' };
   }
   // 默认：最近 7 天 + 今天
-  const lookbackDays = defaultLookbackDays(config);
-  const dates = getClosedDates(lookbackDays);
-  dates.push(getTodayDate());
-  return { dates, range: '7d' };
+  return { dates: getRecentDates(today, defaultLookbackDays(config)), range: '7d' };
 }
 
 function resolveScanDates(flags: Record<string, string | boolean>, config: { lookbackDays?: number }): string[] {
@@ -1251,10 +1322,6 @@ function resolveGlobalLang(flags: Record<string, string | boolean>, config: { la
   return lang;
 }
 
-function getTodayDate(): string {
-  return localDateKey(new Date());
-}
-
 function buildDateRange(from: string, to: string): string[] {
   const start = new Date(from + 'T00:00:00');
   const end = new Date(to + 'T00:00:00');
@@ -1274,13 +1341,9 @@ function buildDateRange(from: string, to: string): string[] {
   return dates;
 }
 
-function getClosedDates(lookbackDays: number): string[] {
+function getRecentDates(today: string, lookbackDays: number): string[] {
   const dates: string[] = [];
-  for (let offset = lookbackDays; offset >= 1; offset -= 1) {
-    const day = new Date();
-    day.setDate(day.getDate() - offset);
-    dates.push(localDateKey(day));
-  }
+  for (let offset = lookbackDays; offset >= 0; offset -= 1) dates.push(shiftDate(today, -offset));
   return dates;
 }
 

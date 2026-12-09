@@ -229,7 +229,7 @@ aiusage config set anthropic-admin-key sk-ant-admin...
 
 ### schedule
 
-Manage automatic sync. Uses `launchd` on macOS and `cron` on Linux.
+Manage automatic sync via `launchd` on macOS or `cron` on Linux. New jobs upload today plus closed dates with bounded catch-up; add `--yesterday` to `schedule on` to keep T+1 (closed dates only). Upgrade existing jobs explicitly; see the [migration guide](https://github.com/0verme/aiusage/blob/main/docs/daily-sync.md) for Windows, NAS and other external schedulers.
 
 ```bash
 aiusage schedule            # enable, default every 5 minutes
@@ -276,7 +276,7 @@ CLI flags (`--lang`, `--no-emoji`) override config values for a single run.
 
 Config file: `~/.aiusage/config.json`
 
-Sync log (when scheduled): `~/.aiusage/sync.log`
+Managed sync log: `~/.aiusage/sync-managed.log` (one `.1` archive; 2 MiB per file). Older jobs may still write `sync.log` until migrated.
 
 ## License
 

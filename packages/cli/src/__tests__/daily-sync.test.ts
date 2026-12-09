@@ -55,13 +55,17 @@ async function makeFakeRepo(options: { bundleExists?: boolean; bundleMtime: Date
 }
 
 describe('resolveCliArgs', () => {
-  it('默认补上 sync --yesterday（与旧的每日调度语义一致）', () => {
-    expect(resolveCliArgs([])).toEqual(['sync', '--yesterday']);
+  it('默认启用 T+1 补传，并保留旧 CLI 的 --yesterday 回退', () => {
+    expect(resolveCliArgs([])).toEqual(['sync', '--scheduled', 'closed', '--yesterday']);
   });
 
   it('用户显式给出日期时不再追加 --yesterday', () => {
     expect(resolveCliArgs(['--today'])).toEqual(['sync', '--today']);
     expect(resolveCliArgs(['sync', '--range', '7d'])).toEqual(['sync', '--range', '7d']);
+    expect(resolveCliArgs(['--lookback', '1'])).toEqual(['sync', '--lookback', '1']);
+    expect(resolveCliArgs(['--lookback=1'])).toEqual(['sync', '--lookback=1']);
+    expect(resolveCliArgs(['--date=2026-10-14'])).toEqual(['sync', '--date=2026-10-14']);
+    expect(resolveCliArgs(['--scheduled=live'])).toEqual(['sync', '--scheduled=live']);
     expect(resolveCliArgs(['--from', '2026-10-01', '--to', '2026-10-09']))
       .toEqual(['sync', '--from', '2026-10-01', '--to', '2026-10-09']);
   });

@@ -156,7 +156,12 @@ export async function scanDates(targetDates: string[], options: ScanOptions = {}
       }
     });
 
-  const results = await Promise.all(scanners);
+  // Do not release the calling sync's lock while sibling scanners are still
+  // running after a failed scan. Results/parsers are unchanged.
+  const results = (await Promise.allSettled(scanners)).map(result => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
 
   return uniqueDates.map((usageDate) => {
     const breakdowns = results

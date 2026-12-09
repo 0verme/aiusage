@@ -12,6 +12,7 @@ import {
   type MemoryUpsertSummary,
 } from "./memory-store.js";
 import { scanMemorySessions } from "./memory-sessions.js";
+import { withStageTimeout } from "./sync-plan.js";
 
 export interface MemoryProcessResult {
   results: Awaited<ReturnType<typeof scanMemorySessions>>;
@@ -70,26 +71,23 @@ export async function runMemoryCommand(
   throw new Error("用法: aiusage memory scan|list|projects|show <project>");
 }
 
-export interface MemoryProcessOptions {
-  /** 可选取消信号；调用方用它给这个非核心阶段设墙钟上限。 */
-  signal?: AbortSignal;
-}
-
 export async function processMemoryDates(
   dates: readonly string[],
   config: AIUsageConfig,
-  options: MemoryProcessOptions = {},
+  timeoutMs?: number,
 ): Promise<MemoryProcessResult> {
-  const results = await scanMemorySessions({
-    dates,
-    projectAliases: config.projectAliases,
-    signal: options.signal,
+  // Only preparatory, read-only work may outlive the timeout. The caller must
+  // await the local write (if any) before releasing its lock.
+  const { results, extractions, database, summary } = await withStageTimeout("Memory", timeoutMs, async (signal) => {
+    const results = await scanMemorySessions({ dates, projectAliases: config.projectAliases, signal });
+    const extractor = new RuleBasedMemoryExtractor();
+    const extractions = results.map((session) => extractor.extract(session));
+    const database = await readMemoryDatabase();
+    signal.throwIfAborted();
+    const summary = emptySummary();
+    for (const extraction of extractions) mergeSummary(summary, applyMemoryExtraction(database, extraction));
+    return { results, extractions, database, summary };
   });
-  const extractor = new RuleBasedMemoryExtractor();
-  const extractions = results.map((session) => extractor.extract(session));
-  const database = await readMemoryDatabase();
-  const summary = emptySummary();
-  for (const extraction of extractions) mergeSummary(summary, applyMemoryExtraction(database, extraction));
   if (extractions.length > 0) await writeMemoryDatabase(database);
   return {
     results,

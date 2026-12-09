@@ -139,7 +139,7 @@ can kill the upload before it happens, which is exactly how six consecutive days
 missing in 2026-10. Run the prebuilt bundle instead:
 
 ```bash
-node packages/cli/dist/daily-sync.js          # sync --yesterday, no install/build
+node packages/cli/dist/daily-sync.js          # T+1 with catch-up, no install/build
 ```
 
 Every build also writes `dist/build-info.json`; `aiusage doctor` prints it under
