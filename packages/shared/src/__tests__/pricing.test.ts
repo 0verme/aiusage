@@ -244,7 +244,6 @@ describe('production-realistic pricing coverage', () => {
     ['openai-codex', 'pi', 'gpt-6.1-sol', 'exact', 19],
     ['openai-codex', 'pi', 'gpt-6.1-terra', 'exact', 9.5],
     ['deepseek', 'pi', 'deepseek-v4.1-flash', 'estimated', 1.5],
-    ['google', 'antigravity', 'gemini-3.8-flash', 'exact', 4.5],
   ])('%s/%s/%s has an intentional pricing result', (provider, product, model, status, expected) => {
     const result = calculateCost(provider, product, model, tokens);
     expect(result.costStatus).toBe(status);

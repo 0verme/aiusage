@@ -21,7 +21,7 @@
   "scripts": {
     "build": "node --import tsx/esm scripts/build.ts",
     "lint": "tsc --noEmit",
-    "test": "node --test test/catalog.test.mjs"
+    "test": "node --import tsx/esm --test test/catalog.test.mjs"
   },
   "devDependencies": {
     "@aiusage/shared": "workspace:*",

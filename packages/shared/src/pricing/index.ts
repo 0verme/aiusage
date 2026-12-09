@@ -1,6 +1,7 @@
 export type {
   Currency,
   PricingTier,
+  PriceChange,
   ModelPricing,
   ProductPricing,
   PricingCatalog,

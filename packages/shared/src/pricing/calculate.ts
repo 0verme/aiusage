@@ -136,7 +136,10 @@ function resolveModelPricing(
     .map(([, value]) => resolveModelInProduct(catalog, value.models, model))
     .filter((value): value is NonNullable<typeof value> => value !== null);
 
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length !== 1) return null;
+  // Keep a unique cross-product reference and its evidence, but never label it exact.
+  const match = matches[0];
+  return { ...match, pricing: { ...match.pricing, force_estimated: true } };
 }
 
 /** 根据模型在定价目录中的唯一归属识别真实厂商。 */
@@ -192,7 +195,7 @@ export interface CalculateCostOptions {
    * 精确路径请在 scanner 侧按单次 event 计算并把 costUSD 上传。
    */
   requestCount?: number;
-  /** ISO usage day for an explicitly dated historical SKU. */
+  /** ISO usage day for dated SKU rates. If omitted, use today's UTC date for current rates. */
   usageDate?: string;
   /** Evidence about per-request service tier and aggregation. */
   costEvidence?: import('../types.js').CostEvidence;
@@ -221,24 +224,36 @@ export function calculateCost(
     reasoningTokens;
 
   const historical = cat.providers[pricingProvider]?.[pricingProduct]?.historical_models?.[model];
-  const resolved = historical && options.usageDate && options.usageDate >= historical.effective_from
+  const match = historical && options.usageDate && options.usageDate >= historical.effective_from
     && options.usageDate <= historical.effective_to
     ? { resolvedModel: model, pricing: historical, normalized: false }
     : resolveModelPricing(cat, pricingProvider, pricingProduct, baseModel);
+  const basePricing = match?.pricing;
+  const usageDay = options.usageDate ?? ((basePricing?.effective_from || basePricing?.price_changes?.length)
+    ? new Date().toISOString().slice(0, 10) : undefined);
+  const resolved = match && (!usageDay || !basePricing?.effective_from || usageDay >= basePricing.effective_from)
+    ? match : null;
+  let pricing = resolved?.pricing;
+  if (pricing?.price_changes && usageDay) {
+    for (const { effective_from, ...change } of pricing.price_changes) {
+      if (effective_from <= usageDay) pricing = { ...pricing, ...change };
+    }
+  }
+
   if (totalTokens === 0) {
     return {
       estimatedCostUsd: 0,
-      costStatus: resolved?.pricing.force_estimated ? 'estimated' : 'exact',
+      costStatus: pricing?.force_estimated ? 'estimated' : 'exact',
       pricingVersion: cat.version,
       pricingIdentity,
       resolvedModel: resolved?.resolvedModel,
-      isFree: resolved?.pricing.is_free,
-      sourceUrl: resolved?.pricing.source_url,
-      checkedAt: resolved?.pricing.checked_at,
+      isFree: pricing?.is_free,
+      sourceUrl: pricing?.source_url,
+      checkedAt: pricing?.checked_at,
     };
   }
 
-  if (!resolved) {
+  if (!resolved || !pricing) {
     return {
       estimatedCostUsd: 0,
       costStatus: 'unavailable',
@@ -248,8 +263,9 @@ export function calculateCost(
     };
   }
 
-  const { resolvedModel, pricing, normalized } = resolved;
-  let costStatus: CostStatus = normalized || pricing.force_estimated ? 'estimated' : 'exact';
+  const { resolvedModel, normalized } = resolved;
+  let costStatus: CostStatus = normalized || pricing.force_estimated
+    || (!options.usageDate && pricing.price_changes?.length) ? 'estimated' : 'exact';
   if (options.costEvidence === 'assumed_standard' || options.costEvidence === 'unknown') {
     costStatus = 'estimated';
   }
