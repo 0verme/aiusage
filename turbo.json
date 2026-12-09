@@ -5,6 +5,10 @@
       "dependsOn": ["^build"],
       "outputs": ["dist/**", "public/**"]
     },
+    "@aiusage/pricing#build": {
+      "dependsOn": ["^build"],
+      "outputs": ["catalog.json"]
+    },
     "dev": {
       "persistent": true,
       "cache": false

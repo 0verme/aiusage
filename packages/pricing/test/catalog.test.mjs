@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { getPricingCatalog } from '@aiusage/shared';
 
 test('catalog.json exposes the public pricing catalog', async () => {
   let raw;
@@ -9,6 +10,7 @@ test('catalog.json exposes the public pricing catalog', async () => {
   } catch (error) {
     assert.fail(`Unable to read catalog.json: ${error instanceof Error ? error.message : String(error)}`);
   }
+  assert.equal(raw, `${JSON.stringify(getPricingCatalog(), null, 2)}\n`, 'Regenerate catalog.json from shared pricing');
   const catalog = JSON.parse(raw);
   assert.match(catalog.version, /^\d{4}-\d{2}-\d{2}/);
   assert.ok(catalog.providers?.openai?.codex);

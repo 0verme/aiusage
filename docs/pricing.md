@@ -56,7 +56,8 @@ packages/shared/src/pricing/
 | `cache_write_per_million` | 通用 cache write 价（OpenAI GPT-6 / GPT-5.6 按未缓存 input × 1.25；Kimi 的缓存未命中按普通输入价） |
 | `cache_write_5m_per_million` / `cache_write_1h_per_million` | Anthropic 风格 prompt caching write |
 | `tiers?: PricingTier[]` | 阶梯定价：按 input token 数命中不同档位（Qwen / Gemini 2.5 Pro / GLM 等） |
-| `effective_from` / `effective_to` | 价格生效区间（审计用） |
+| `effective_from` / `effective_to` | `effective_from` 是已确认的 SKU 起始日；未到生效日不套价。`effective_to` 用于 `historical_models` 的有界历史条目，不用于推断普通条目的下线或涨价 |
+| `price_changes` | 同币种、同 SKU、同服务档位的后续费率，按 `effective_from` 升序登记；每个节点独立记录 `source_url` 和 `checked_at` |
 | `notes` | 备注（如 `deprecated`、`75% off promo until ...`） |
 | `source_url` / `checked_at` | 单价来源与最近核对日期；新增价格必须填写 |
 | `is_free` | 官方明确标注为免费；和缺价的 0 美元分开 |
@@ -87,6 +88,12 @@ fx: { CNY: 7.2 }  // 1 USD = N CNY
 ```
 
 Worker 启动时可通过 env 覆盖（暂未实现，规划中）。
+
+## 已核实的日期切价
+
+有 `price_changes` 的条目在切价前使用顶层基价；到达 `effective_from` 当日起套用该节点覆盖的字段，未列出的字段继承上一档。CLI report、Worker ingest 和历史重算传入用量日；只有拿不到用量日时才按当前 UTC 日取价并标为估算。日期粒度不重建供应商时区、单次请求档位或实付。Antigravity 借用 Gemini/Claude API 的价格只作为估算，不代表订阅或额度扣费。
+
+具体证据、实际差集及 dry-run 见 [C 线定价变更报告](pricing-upstream-c-review.md)。
 
 ## 阶梯定价
 
@@ -161,7 +168,7 @@ Overview API 和历史重估报告将 `cost_status=unavailable` 计入缺价，�
 2. 价格务必从**官方文档**取，填写 `source_url`、`checked_at` 和必要的 `notes`
 3. 已下架模型不要删除，仅在 `notes` 加 `deprecated` 标注（保证历史数据可重算）
 4. 在 `catalog.ts` 的 `PRICING_VERSION` 升级价格版本，便于审计追溯
-5. 跑 `corepack pnpm --filter @aiusage/shared test` —— CI 测试会校验关键模型可解析
+5. 用 `corepack pnpm --filter @aiusage/pricing build` 生成并提交 `packages/pricing/catalog.json`；跑 `corepack pnpm --filter @aiusage/shared test`、`corepack pnpm --filter @aiusage/pricing test`。后者校验产物与共享目录逐字节一致
 6. 若新增 provider，记得在 `catalog.ts` 的 `providers` 与 `pricing.test.ts` 的 `required` 数组里同步登记
 
 ## 已知影子价（非真实结算价）

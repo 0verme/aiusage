@@ -359,7 +359,7 @@ describe('calculateBreakdownCost', () => {
     }, warnings);
 
     expect(cost).toBe(0.0006);
-    expect([...warnings]).toEqual([]);
+    expect([...warnings]).toEqual(['gpt-5.6 已按 gpt-5.6-sol 的公开单价估算。']);
   });
 
   it('trusts Trae international vendor cost across catalog versions', async () => {

@@ -26,6 +26,15 @@ export interface PricingTier {
   cache_write_1h_per_million?: number;
 }
 
+/** Dated overrides to the base rates, not a different model, currency or service tier. */
+export type PriceChange = Partial<Omit<PricingTier, 'threshold'>> & {
+  /** First usage day at these rates (inclusive). */
+  effective_from: string;
+  source_url: string;
+  checked_at: string;
+  tiers?: PricingTier[];
+};
+
 /**
  * 单模型定价。
  * - 非阶梯模型：直接填顶层字段，tiers 留空
@@ -39,7 +48,7 @@ export interface ModelPricing {
   checked_at?: string;
   /** Explicit zero-price listing; a zero-valued estimate is otherwise ambiguous. */
   is_free?: boolean;
-  /** 该价格生效起始日（ISO date，YYYY-MM-DD）；用于审计 */
+  /** Earliest supported usage day for this SKU, when officially established. */
   effective_from?: string;
   /** 该价格失效日；填了表示已废弃 */
   effective_to?: string;
@@ -61,6 +70,8 @@ export interface ModelPricing {
 
   /** 阶梯定价（按 input token 数）。非空时覆盖顶层 input/output。 */
   tiers?: PricingTier[];
+  /** Overrides applied in ascending effective_from order; earlier dates use the base rates. */
+  price_changes?: PriceChange[];
 }
 
 /** 一个 provider/product 下的模型集合。 */

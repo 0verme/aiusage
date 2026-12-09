@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-22-route-pricing-v1",
+  "version": "2026-12-09-evidence-v1",
   "fx": {
     "CNY": 7.2
   },
@@ -29,6 +29,34 @@
     "anthropic": {
       "claude-code": {
         "models": {
+          "claude-fable-5-2": {
+            "currency": "USD",
+            "exact_model_only": true,
+            "force_estimated": true,
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
+            "checked_at": "2026-12-09",
+            "effective_from": "2026-11-09",
+            "notes": "Standard Claude API equivalent; no subscription payment or Fast-tier inference.",
+            "input_per_million": 8,
+            "output_per_million": 40,
+            "cached_input_per_million": 0.2,
+            "cache_write_5m_per_million": 10,
+            "cache_write_1h_per_million": 16
+          },
+          "claude-fable-5-1": {
+            "currency": "USD",
+            "exact_model_only": true,
+            "force_estimated": true,
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing#model-pricing",
+            "checked_at": "2026-12-09",
+            "effective_from": "2026-09-01",
+            "notes": "Standard Claude API equivalent, not subscription payment.",
+            "input_per_million": 10,
+            "output_per_million": 50,
+            "cached_input_per_million": 0.25,
+            "cache_write_5m_per_million": 12.5,
+            "cache_write_1h_per_million": 20
+          },
           "claude-fable-5": {
             "currency": "USD",
             "input_per_million": 10,
@@ -59,24 +87,52 @@
           },
           "claude-sonnet-5-5": {
             "currency": "USD",
-            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-            "checked_at": "2026-11-14",
+            "source_url": "https://platform.claude.com/docs/en/release-notes/overview#october-7-2026",
+            "checked_at": "2026-12-09",
+            "effective_from": "2026-09-28",
+            "notes": "Standard Claude API rates; cache reads lowered from $0.20 to $0.10 on 2026-10-07.",
             "input_per_million": 2,
             "output_per_million": 10,
             "cache_write_5m_per_million": 2.5,
             "cache_write_1h_per_million": 4,
-            "cached_input_per_million": 0.1
+            "cached_input_per_million": 0.2,
+            "price_changes": [
+              {
+                "effective_from": "2026-10-07",
+                "source_url": "https://platform.claude.com/docs/en/release-notes/overview#october-7-2026",
+                "checked_at": "2026-12-09",
+                "cached_input_per_million": 0.1
+              }
+            ]
           },
           "claude-haiku-5-5": {
             "currency": "USD",
-            "source_url": "https://platform.claude.com/docs/en/models/haiku-5-5/overview",
-            "checked_at": "2026-11-14",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing",
+            "checked_at": "2026-12-09",
             "effective_from": "2026-10-07",
+            "notes": "Standard Claude API; prompts over 100,000 total input tokens pay the higher rate for the entire request.",
             "input_per_million": 0.1,
             "output_per_million": 0.5,
             "cache_write_5m_per_million": 0.125,
             "cache_write_1h_per_million": 0.2,
-            "cached_input_per_million": 0.01
+            "cached_input_per_million": 0.01,
+            "tiers": [
+              {
+                "threshold": 100000,
+                "input_per_million": 0.1,
+                "output_per_million": 0.5,
+                "cached_input_per_million": 0.01,
+                "cache_write_5m_per_million": 0.125,
+                "cache_write_1h_per_million": 0.2
+              },
+              {
+                "input_per_million": 0.5,
+                "output_per_million": 2.5,
+                "cached_input_per_million": 0.05,
+                "cache_write_5m_per_million": 0.625,
+                "cache_write_1h_per_million": 1
+              }
+            ]
           },
           "claude-opus-5": {
             "currency": "USD",
@@ -137,8 +193,9 @@
           },
           "claude-sonnet-5": {
             "currency": "USD",
-            "effective_to": "2026-08-31",
-            "notes": "introductory pricing through 2026-08-31; standard pricing is $3 input / $15 output from 2026-09-01",
+            "source_url": "https://platform.claude.com/docs/en/release-notes/overview#august-10-2026",
+            "checked_at": "2026-12-09",
+            "notes": "Introductory price became the standard rate; announced 2026-09-01 increase was cancelled.",
             "input_per_million": 2,
             "output_per_million": 10,
             "cache_write_5m_per_million": 2.5,
@@ -847,21 +904,41 @@
           },
           "gemini-4-carbon": {
             "currency": "USD",
-            "source_url": "https://aistudio.google.com/docs/pricing",
+            "source_url": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
             "checked_at": "2026-11-23",
-            "notes": "introductory price through 2026-11-30; implicit caching only",
+            "notes": "Standard paid tier; introductory rate through 2026-11-30; implicit caching only",
             "input_per_million": 2,
             "cached_input_per_million": 0.1,
-            "output_per_million": 10
+            "output_per_million": 10,
+            "price_changes": [
+              {
+                "effective_from": "2026-12-01",
+                "source_url": "https://aistudio.google.com/docs/changelog#12-01-2026",
+                "checked_at": "2026-12-09",
+                "input_per_million": 4,
+                "cached_input_per_million": 0.2,
+                "output_per_million": 20
+              }
+            ]
           },
           "gemini-4-argon": {
             "currency": "USD",
-            "source_url": "https://aistudio.google.com/docs/pricing",
+            "source_url": "https://aistudio.google.com/docs/pricing#gemini-4-argon",
             "checked_at": "2026-11-23",
-            "notes": "introductory price through 2026-11-30; implicit caching only",
+            "notes": "Standard paid tier; introductory rate through 2026-11-30; implicit caching only",
             "input_per_million": 2,
             "cached_input_per_million": 0.1,
-            "output_per_million": 10
+            "output_per_million": 10,
+            "price_changes": [
+              {
+                "effective_from": "2026-12-01",
+                "source_url": "https://aistudio.google.com/docs/changelog#12-01-2026",
+                "checked_at": "2026-12-09",
+                "input_per_million": 4,
+                "cached_input_per_million": 0.2,
+                "output_per_million": 20
+              }
+            ]
           },
           "gemini-4-hydrogen": {
             "currency": "USD",
@@ -874,30 +951,71 @@
           "gemini-3.8-flash": {
             "exact_model_only": true,
             "currency": "USD",
-            "source_url": "https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash",
-            "checked_at": "2026-11-18",
-            "notes": "Standard paid tier through 2026-12-31; introductory price ends then. Thinking tokens are included in output price. Context-cache storage charges are not available in token counters.",
+            "source_url": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+            "checked_at": "2026-12-09",
+            "notes": "Standard paid tier; introductory rate through 2026-12-31. Output includes thinking; cache storage is excluded.",
             "input_per_million": 0.75,
             "cached_input_per_million": 0.075,
-            "output_per_million": 3.75
+            "output_per_million": 3.75,
+            "price_changes": [
+              {
+                "effective_from": "2027-01-01",
+                "source_url": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "checked_at": "2026-12-09",
+                "input_per_million": 1.5,
+                "cached_input_per_million": 0.15,
+                "output_per_million": 7.5
+              }
+            ]
           },
           "gemini-3.7-flash": {
             "currency": "USD",
-            "source_url": "https://aistudio.google.com/docs/pricing",
+            "source_url": "https://aistudio.google.com/docs/changelog#08-13-2026",
             "checked_at": "2026-11-23",
-            "notes": "introductory price through 2026-12-31; cache storage is excluded",
+            "notes": "Preserves the original introductory rate. Gemini API routes this ID to 3.8 Flash since 2026-10-08; cache storage is excluded.",
             "input_per_million": 0.75,
             "cached_input_per_million": 0.075,
-            "output_per_million": 3.75
+            "output_per_million": 3.75,
+            "price_changes": [
+              {
+                "effective_from": "2027-01-01",
+                "source_url": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "checked_at": "2026-12-09",
+                "input_per_million": 1.5,
+                "cached_input_per_million": 0.15,
+                "output_per_million": 7.5
+              }
+            ]
           },
           "gemini-3.6-flash": {
             "currency": "USD",
-            "source_url": "https://aistudio.google.com/docs/pricing",
-            "checked_at": "2026-11-23",
-            "notes": "introductory price through 2026-12-31; cache storage is excluded",
+            "source_url": "https://aistudio.google.com/docs/pricing#gemini-3.6-flash",
+            "checked_at": "2026-12-09",
+            "notes": "Standard paid tier; introductory rate through 2026-12-31; cache storage is excluded",
             "input_per_million": 0.75,
             "cached_input_per_million": 0.075,
-            "output_per_million": 3.75
+            "output_per_million": 3.75,
+            "price_changes": [
+              {
+                "effective_from": "2027-01-01",
+                "source_url": "https://aistudio.google.com/docs/pricing#gemini-3.6-flash",
+                "checked_at": "2026-12-09",
+                "input_per_million": 1.5,
+                "cached_input_per_million": 0.15,
+                "output_per_million": 7.5
+              }
+            ]
+          },
+          "gemini-3.5-flash-lite": {
+            "exact_model_only": true,
+            "currency": "USD",
+            "source_url": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+            "checked_at": "2026-12-09",
+            "effective_from": "2026-07-21",
+            "notes": "Standard paid tier, not a subscription charge; excludes cache storage.",
+            "input_per_million": 0.3,
+            "cached_input_per_million": 0.03,
+            "output_per_million": 2.5
           },
           "gemini-3.5-flash": {
             "currency": "USD",

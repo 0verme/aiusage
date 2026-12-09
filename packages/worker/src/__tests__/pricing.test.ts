@@ -19,6 +19,23 @@ describe('getPricingCatalog', () => {
 // ─── calculateCost: 基本计费 ───
 
 describe('calculateCost: 基本计费', () => {
+  it('以用量日估算 Antigravity Carbon，不把 API 参考价记成实际费用', () => {
+    const breakdown = {
+      provider: 'google', product: 'antigravity', channel: 'cli', model: 'gemini-4-carbon',
+      project: 'fixture', eventCount: 1, inputTokens: 1_000_000, cachedInputTokens: 1_000_000,
+      cacheWriteTokens: 0, outputTokens: 1_000_000, reasoningOutputTokens: 0,
+    } as const;
+    expect(calculateIngestBreakdownCost(breakdown, '2026-11-30')).toMatchObject({
+      estimatedCostUsd: 12.1, costStatus: 'estimated', costSource: 'catalog_estimate',
+    });
+    expect(calculateIngestBreakdownCost(breakdown, '2026-12-01')).toMatchObject({
+      estimatedCostUsd: 24.2, costStatus: 'estimated', costSource: 'catalog_estimate',
+    });
+    expect(calculateIngestBreakdownCost({ ...breakdown, costUSD: 5, costSource: 'provider_actual' }, '2026-12-02')).toMatchObject({
+      estimatedCostUsd: 5, costStatus: 'exact', costSource: 'provider_actual',
+    });
+  });
+
   it('优先采用 scanner 按请求累计的精确成本', () => {
     const result = calculateIngestBreakdownCost({
       provider: 'openai',
