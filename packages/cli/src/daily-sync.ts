@@ -22,7 +22,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,8 +38,8 @@ const BUILD_INPUTS = [
   'pnpm-lock.yaml',
 ];
 
-/** 已经指定目标日期的参数；出现任何一项就不再追加默认的 --yesterday。 */
-const DATE_SELECTORS = ['--today', '--yesterday', '--range', '--date', '--from', '--to', '--start', '--end'];
+/** 已指定日期或定时模式时，不再注入默认 T+1。 */
+const DATE_SELECTORS = ['--today', '--yesterday', '--range', '--date', '--from', '--to', '--start', '--end', '--lookback', '--scheduled'];
 
 /**
  * 信息类参数：只「查看」而不「执行」。
@@ -127,8 +127,10 @@ export function resolveCliArgs(cliArgs: readonly string[]): string[] {
 
   // 只为 sync 补默认日期：其它子命令（scan/report/...）的日期语义不同，
   // 替它们编造 --yesterday 会产生错误行为。
-  if (args[0] === 'sync' && !args.some((arg) => DATE_SELECTORS.includes(arg))) {
-    args.push('--yesterday');
+  if (args[0] === 'sync' && !args.some((arg) => DATE_SELECTORS.includes(arg.split('=', 1)[0]))) {
+    // --yesterday keeps T+1 even if an explicitly overridden bundle is old
+    // and ignores --scheduled. Upgrade both bundles to enable catch-up + lock.
+    args.push('--scheduled', 'closed', '--yesterday');
   }
   return args;
 }
@@ -253,8 +255,16 @@ export function runDailySync(argv: readonly string[] = process.argv.slice(2)): n
   return result.status ?? 1;
 }
 
-const invokedDirectly = process.argv[1] !== undefined
-  && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+function isDirectInvocation(entry: string | undefined): boolean {
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+const invokedDirectly = isDirectInvocation(process.argv[1]);
 if (invokedDirectly) {
   process.exitCode = runDailySync();
 }

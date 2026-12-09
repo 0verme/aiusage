@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -15,7 +15,7 @@ vi.mock('node:os', async () => {
 
 vi.mock('../config.js', () => ({
   readConfig: async () => ({ deviceId: 'dev-1', targets: [] }),
-  getConfigPath: () => '/tmp/aiusage-test-config.json',
+  getConfigPath: () => join(homeDir, 'config.json'),
 }));
 
 vi.mock('../api.js', () => ({
@@ -29,15 +29,15 @@ vi.mock('../schedule.js', () => ({
 let homeDir: string;
 
 beforeEach(async () => {
-  homeDir = join(tmpdir(), `aiusage-doctor-${Date.now()}`);
+  homeDir = await mkdtemp(join(tmpdir(), 'aiusage-doctor-'));
   mockHomedir.mockReturnValue(homeDir);
-  await mkdir(homeDir, { recursive: true });
-  await writeFile('/tmp/aiusage-test-config.json', '{}');
+  vi.stubEnv('XDG_DATA_HOME', join(homeDir, '.local', 'share'));
+  await writeFile(join(homeDir, 'config.json'), '{}');
 });
 
 afterEach(async () => {
   await rm(homeDir, { recursive: true, force: true });
-  await rm('/tmp/aiusage-test-config.json', { force: true });
+  vi.unstubAllEnvs();
 });
 
 describe('runDoctor', () => {

@@ -13,6 +13,7 @@ import type {
 
 const SCHEMA_VERSION = '1.0';
 const DEFAULT_LOOKBACK_DAYS = 7;
+const UPLOAD_TIMEOUT_MS = 120_000;
 const execFileAsync = promisify(execFile);
 
 export interface HealthResponse {
@@ -80,6 +81,7 @@ export async function uploadDailyUsage(
 }> {
   return requestJson(`${apiBaseUrl}/api/v1/ingest/daily`, {
     method: 'POST',
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     headers: {
       Authorization: `Bearer ${config.deviceToken}`,
       'Content-Type': 'application/json',
@@ -120,6 +122,7 @@ export async function uploadMemory(
   };
   return requestJson(`${apiBaseUrl}/api/v1/memory/ingest`, {
     method: 'POST',
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     headers: {
       Authorization: `Bearer ${config.deviceToken}`,
       'Content-Type': 'application/json',
@@ -253,6 +256,7 @@ process.stdout.write(JSON.stringify({
         AIUSAGE_REQUEST_PAYLOAD: payload,
       },
       maxBuffer: 10 * 1024 * 1024,
+      signal: init?.signal ?? undefined,
     },
   );
 

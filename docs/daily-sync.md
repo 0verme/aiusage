@@ -48,11 +48,12 @@ npm install -g @0verme/aiusage-cli@<version>
 node packages/cli/dist/daily-sync.js
 ```
 
-默认等价于 `sync --yesterday`，即上传「前一天」的完整快照。常用变体：
+默认调用 `sync --scheduled closed --yesterday`：从昨天开始，只处理**已结束**的本地日期，支持失败或漏跑后补传。附带的 `--yesterday` 让旧 bundle 仍维持 T+1，但只有新版 bundle 有锁和补传。常用变体：
 
 ```bash
-node packages/cli/dist/daily-sync.js -- --today        # 上传当天
-node packages/cli/dist/daily-sync.js -- --range 7d     # 补传最近 7 天
+node packages/cli/dist/daily-sync.js -- --today        # 明确只传今天，不更新定时补传进度
+node packages/cli/dist/daily-sync.js -- --lookback 1   # 昨天 + 今天，不更新定时补传进度
+node packages/cli/dist/daily-sync.js -- --managed-log  # T+1 补传，使用有界日志
 node packages/cli/dist/daily-sync.js --bundle /path/to/dist/cli.js
 ```
 
@@ -66,26 +67,37 @@ node packages/cli/dist/daily-sync.js --bundle /path/to/dist/cli.js
 - 子进程被信号中断（例如调度器强杀）时以退出码 `3` 失败，且明确提示「上传结果未知，
   请核对服务端」，避免把「被中断」误读成「已完成」。
 
-## 调度器配置
+## 调度器兼容与旧任务迁移
 
-仓库内 `docs/aiusage-daily-sync-task.xml` 是 Windows 计划任务的参考定义，已修正为
-`sync --yesterday`。
+**只更新 CLI 不会更新已注册的任务**。升级前记录当前参数、账户、时区、触发间隔及日志路径；暂停旧任务、等在跑的同步退出，再部署两个同一提交的构建产物，最后按下表更新任务。避免旧 CLI 和新版 CLI 同时上传（旧版不认识新锁）。切换后用 `--version`、构建来源和任务实际命令核对路径，再在授权的测试目标上触发一次。不要为了迁移再创建一个并行任务。
 
-> 注意：计划任务里的参数若写成 `sync --today`，在 00:30 触发时只能扫到「今天刚开始」
-> 的近乎空数据。必须用 `sync --yesterday`（或由 `daily-sync.js` 提供默认值）。
+| 场景 | 本仓库支持 | 人工升级步骤 |
+| --- | --- | --- |
+| macOS `launchd` | CLI 管理 `com.aiusage.sync`；新 plist 使用 `ProcessType=Background`、`LowPriorityIO=true`、`Nice=10` | 先运行 `aiusage schedule status` 记录设置。使用**新版稳定路径**执行 `aiusage schedule on --every 5m`（按原间隔替换 `5m`，原为 T+1 则追加 `--yesterday`），会重新载入本任务。以 `launchctl print gui/$(id -u)/com.aiusage.sync` 检查实际参数。 |
+| Linux `cron` | CLI 管理以 `# aiusage-sync` 结尾的用户 cron 行 | `crontab -l` 备份，按原模式/间隔重新运行上面的 `schedule on`，再检查旧行已替换。未标记的旧任务，用 `crontab -e` 改原有行，只替换命令参数、不改触发时间。 |
+| Windows Task Scheduler | 仓库仅提供 [参考 XML](./aiusage-daily-sync-task.xml)，CLI 不管理 | 先导出现有任务备份，编辑旧任务的「操作」，或替换参考 XML 的用户、触发时间、所有路径后人工导入。同一目录/账户下只保留一个任务。保留 `StartWhenAvailable`、`IgnoreNew`；如果使用不同执行账户，要确认它能访问相同的用户用量目录和配置。 |
+| NAS / Docker 内部定时 | 没有仓库管理的容器调度；由设备现有 cron/入口维护 | 更新原来容器内的命令，使用镜像内绝对路径；给执行用户持久化 `~/.aiusage`、确保扫描目录挂载可读、配置目录可写并固定正确的 `TZ`。对同一逻辑设备只启一个 uploader 容器，不跨 PID 命名空间共享锁。不另装一套调度器。 |
+| CLI 手工同步 | `sync`、`import` 日期选项继续兼容 | 保留 `--today`、`--yesterday`、`--lookback 1` 等手工命令，不把它们当作失败补传任务。 |
 
-导入前请把 `<Command>` 指向前一步骤产出的、已固定版本的 CLI（下例为示意，请换成
-本机实际路径）：
+外部任务若使用 CLI bundle，保留原触发间隔并使用以下命令之一：
 
-```xml
-<Exec>
-  <Command>node</Command>
-  <Arguments>E:\AI生成代码\aiusage\packages\cli\dist\daily-sync.js</Arguments>
-  <WorkingDirectory>E:\AI生成代码\aiusage</WorkingDirectory>
-</Exec>
+```bash
+/absolute/node /absolute/dist/cli.js sync --scheduled live --managed-log
+/absolute/node /absolute/dist/cli.js sync --scheduled closed --yesterday --managed-log
 ```
 
-任务设置建议保留 `MultipleInstancesPolicy=IgnoreNew`，避免两次运行叠加。
+- `live` 补传已结束日期并传今天（替换高频 `sync --today` / `--lookback 1`）。
+- `closed` 只传已结束日期（替换 T+1 `sync --yesterday`；00:30 等每日任务不改为实时模式）。
+- Windows 使用 `node.exe` 的绝对路径作为程序，带空格或中文的脚本路径用引号包起来，参数独立填写，例如 `"E:\AI 生成代码\aiusage\packages\cli\dist\daily-sync.js" -- --managed-log`；「起始于」填仓库根目录（不含引号）。
+- 使用备用 bundle 或降级前，先停任务并还原原参数，避免旧 CLI 忽略 `--scheduled live` 后走默认时间范围。保留 `config.json` 的备份，勿手动复制其他设备的进度。
+
+### 日期、失败补传与互斥
+
+- `--lookback 1` 一直表示**昨天和今天**。旧 `daily-sync` 漏识别它，把 `--yesterday` 追加到后面导致只扫昨天；新版按原样透传。不传显式日期的 `daily-sync` 才会注入 T+1 补传模式。
+- 一次同步在锁内读取本地日期与时区，日期清单此后固定。午夜前启动、午夜后完成的实时任务，不会把当天的部分数据标记为已结束；下一次会重扫昨天，覆盖上一轮扫描后才落盘的尾部。若检测到运行中时区变化，停止余下上传；时区或设备 ID 改变后重置进度为昨天。日期用日历日而非固定 24 小时计算。
+- 每个已注册目标独立记录 `scheduledSync.through`（最后成功处理的已结束日期）。新设备/旧配置第一次只从昨天起，不推测旧缺口；在扫描前记录起点，失败、强杀或漏跑后从未完成日期重扫。每一批收到确认后才计入相应目标的结果，全部批次完成才推进进度。空日仍不上传，并可推进日历进度；每次至少复扫昨天。自动追溯最多 7 个已结束日，日志列出更早的缺口；先用 `scan`/`report` 核对原始日志仍完整，再考虑以 `--from` / `--to` 手工补传，不要盲目补历史。可选 Memory 仍只处理正常的今天/昨天时段，不扩展到七日补传窗口。
+- 同一个本地 `config.json` 的 `sync`、`import`、`daily-sync` 派生的 CLI 及配置编辑互斥，冲突返回非零并输出 `AIUSAGE_SYNC_BUSY`、PID 和锁标记路径。等任务退出后重试即可。锁心跳仅供诊断；休眠、慢扫描或时间跳变不会因 mtime 旧而被抢锁。仅确认同宿主 PID 已退出才回收；若 PID 重用、主机名变了或遇到未知标记，先停用任务并确认**所有**对应 CLI 都已退出，再人工移走孤儿标记；绝不删除活锁。不支持跨主机、跨容器 PID 命名空间或网络共享文件系统上的互斥。
+- 定时运行建议使用 `--managed-log`：`~/.aiusage/sync-managed.log` 和 `.1` 各最多 2 MiB。只在锁内滚动由 CLI 自己写的日志，不重命名旧的 `sync.log`，也不要把外部重定向指到 managed 文件。忙碌提示在进入日志写入前返回给调度器的 stderr；旧日志及外部任务定向的 stdout/stderr 仍由系统管理。
 
 ## 如何确认调度跑的是哪份代码
 
@@ -126,6 +138,8 @@ aiusage doctor                              # 基本配置 分组里的「构建
 再重插」，即整天替换。发送 0 条 breakdown 不会报错，只会把该日已有的 token 汇总清零、
 明细删光。因此本地在构造上传计划时会跳过这种日期 —— 方向是明确的：
 少传一天只会少一天数据，传空快照会破坏已有历史。
+
+**客户端互斥锁不能替代 Worker 端的快照时序和完整性保护。** 非空但不完整的扫描仍不一定安全；不同 HOME/设备/旧版客户端、请求超时或进程退出后服务端仍在处理等情况，都不在本地锁的保证内。服务端快照顺序、完整性和历史保护见 #31 F 线。
 
 ## 相关环境变量
 
