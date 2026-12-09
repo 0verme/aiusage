@@ -86,7 +86,7 @@ export async function discoverProjects(
 /** 从 Claude 项目目录中读取 jsonl 首行的 cwd 来获取真实项目名 */
 async function discoverClaudeProjects(): Promise<string[]> {
   const names: string[] = [];
-  for (const baseDir of getClaudeProjectDirs()) {
+  for (const baseDir of await getClaudeProjectDirs()) {
     let entries;
     try {
       entries = await readdir(baseDir, { withFileTypes: true });

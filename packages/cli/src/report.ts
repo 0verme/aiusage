@@ -14,7 +14,7 @@ import {
 } from './scanners/trae.js';
 import { discoverOpenCodeUsageDates } from './scanners/opencode.js';
 import { resolvePiSessionDirs } from './scanners/pi.js';
-import { getClaudeProjectDirs } from './scanners/claude-paths.js';
+import { findClaudeSessionFiles, getClaudeProjectDirs } from './scanners/claude-paths.js';
 import type { PricingInfo } from './pricing.js';
 
 export type ReportRange = '7d' | '1m' | '3m' | '6m' | 'all' | 'today';
@@ -508,38 +508,19 @@ async function discoverAntigravityDates(dates: Set<string>): Promise<void> {
 }
 
 async function discoverClaudeDates(dates: Set<string>): Promise<void> {
-  for (const baseDir of getClaudeProjectDirs()) {
-    let projectDirs: string[];
-    try {
-      projectDirs = await readdir(baseDir);
-    } catch {
-      continue;
-    }
-
-    for (const projectDir of projectDirs) {
-      const jsonlFiles: string[] = [];
+  for await (const { filePath } of findClaudeSessionFiles(await getClaudeProjectDirs())) {
+    const content = await safeReadUtf8(filePath);
+    if (!content) continue;
+    for (const line of content.split('\n')) {
+      if (!line.trim()) continue;
+      let record: { timestamp?: string } | null;
       try {
-        await walkForClaudeJsonl(join(baseDir, projectDir), jsonlFiles);
+        record = JSON.parse(line);
       } catch {
         continue;
       }
-
-      for (const filePath of jsonlFiles) {
-        const content = await safeReadUtf8(filePath);
-        if (!content) continue;
-
-        for (const line of content.split('\n')) {
-          if (!line.trim()) continue;
-          let record: { timestamp?: string };
-          try {
-            record = JSON.parse(line);
-          } catch {
-            continue;
-          }
-          const ts = parseTimestamp(record.timestamp);
-          if (ts) dates.add(toDateKey(ts));
-        }
-      }
+      const ts = parseTimestamp(record?.timestamp);
+      if (ts) dates.add(toDateKey(ts));
     }
   }
 }
@@ -560,18 +541,6 @@ async function discoverCodexDates(dates: Set<string>): Promise<void> {
       if (record.type !== 'event_msg' || record.payload?.type !== 'token_count') continue;
       const ts = parseTimestamp(record.timestamp);
       if (ts) dates.add(toDateKey(ts));
-    }
-  }
-}
-
-async function walkForClaudeJsonl(dir: string, result: string[]): Promise<void> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await walkForClaudeJsonl(fullPath, result);
-    } else if (entry.name.endsWith('.jsonl')) {
-      result.push(fullPath);
     }
   }
 }

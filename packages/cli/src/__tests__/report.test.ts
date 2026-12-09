@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
@@ -93,6 +93,34 @@ describe('buildLocalReport', () => {
 
     expect(report.daily.map(day => day.usageDate)).toEqual(['2026-07-09', '2026-07-21']);
     expect(report.totals.eventCount).toBe(2);
+  });
+
+  it('reports archived Claude sessions from named profiles, with one estimate across mirror roots', async () => {
+    const config = join(homeDir, '.claude-office');
+    const project = join(config, 'projects', 'project', 'archive', '2025');
+    const mirror = join(homeDir, '.claude-mirror', 'projects', 'project');
+    await mkdir(project, { recursive: true });
+    await mkdir(mirror, { recursive: true });
+    await symlink(config, join(homeDir, '.claude-link'), 'junction');
+    vi.stubEnv('ANTHROPIC_BASE_URL', 'https://api.anthropic.com');
+    const day = '2025-12-01';
+    const row = {
+      timestamp: `${day}T12:00:00Z`, sessionId: 'archived', requestId: 'original', cwd: '/work/project',
+      costUSD: 9, // client estimate is evidence, not the catalog estimate or provider actual
+      message: { id: 'old-msg', model: 'claude-sonnet-4-5-20250929', usage: {
+        input_tokens: 200, output_tokens: 30, cache_read_input_tokens: 500, cache_creation_input_tokens: 100,
+      } },
+    };
+    const original = join(project, 'archived.jsonl');
+    await writeFile(original, JSON.stringify(row));
+    await utimes(original, new Date(row.timestamp), new Date(row.timestamp));
+    await writeFile(join(mirror, 'copy.jsonl'), JSON.stringify({ ...row, requestId: undefined }));
+
+    const { buildLocalReport } = await import('../report.js');
+    const report = await buildLocalReport('all', { tools: ['claude-code'] });
+    expect(report.daily.map(entry => entry.usageDate)).toEqual([day]);
+    expect(report.totals).toMatchObject({ eventCount: 1, totalTokens: 830, cacheWriteTokens: 100 });
+    expect(report.totals.estimatedCostUsd).toBe(0.0016); // $0.001575 at catalog rates, rounded to 4 decimals
   });
 
   it('discovers custom Pi and Oh My Pi session roots for all-history reports', async () => {
