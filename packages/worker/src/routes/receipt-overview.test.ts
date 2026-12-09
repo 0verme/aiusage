@@ -46,6 +46,10 @@ it('reconciles a filtered receipt against SQLite and picks up a late device on t
     const first = await query(custom);
     expect(first.activeDevices).toBe(1);
     expect(first.tokenComposition[0].totalTokens).toBe(38);
+    expect(first.providerDailyTrend).toEqual(expect.arrayContaining([
+      expect.objectContaining({ provider: 'openai', estimatedCostUsd: 0, hasUnknownCost: true }),
+      expect.objectContaining({ provider: 'deepseek', estimatedCostUsd: 1.5678, hasUnknownCost: false }),
+    ]));
     insert.run('b', 'pi', 'DeepSeek-V4-Flash-0731', 2, 'legacy_unknown', 'exact');
     const late = await query('range=latest&' + scope);
     expect(late.filters.selection.startDate).toBe('2026-01-01');
@@ -55,6 +59,9 @@ it('reconciles a filtered receipt against SQLite and picks up a late device on t
     expect(late.modelCostShare.find(item => item.value === 'deepseek-v4-flash')?.pricing)
       .toEqual({ knownUsd: 1.5678, unverifiedUsd: 2, pricedRows: 1, totalRows: 2 });
     expect(late.totalCostUsd).toBe(3.5678);
+    expect(late.providerDailyTrend).toContainEqual({
+      usageDate: '2026-01-01', provider: 'deepseek', estimatedCostUsd: 3.5678, hasUnknownCost: true,
+    });
     expect(late.costCoverage).toMatchObject({ coveredTokens: 18, unpricedTokens: 20, legacyUnknownTokens: 20 });
     expect((await query(custom)).modelCostShare).toEqual(late.modelCostShare);
   } finally { db.close(); }

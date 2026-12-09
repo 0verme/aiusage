@@ -239,6 +239,8 @@ export interface ProviderDailyTrendItem {
   usageDate: string;
   provider: string;
   estimatedCostUsd: number;
+  /** Tooltip provenance only. Omitted by older Workers. */
+  hasUnknownCost?: boolean;
 }
 
 export interface TokenCompositionItem {

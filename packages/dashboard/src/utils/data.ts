@@ -383,23 +383,33 @@ export function transformSankey(input?: SankeyGraph): DashboardSankeyData | null
 export function pivotProviderTrend(
   dailyTrend: OverviewPayload['dailyTrend'],
   providerTrend: OverviewPayload['providerDailyTrend'],
-): { data: Record<string, unknown>[]; providers: string[] } {
+): { data: Record<string, unknown>[]; providers: string[]; unknownByDay: Map<string, Set<string>> } {
   const providerSet = new Set<string>();
-  const dateMap = new Map<string, Record<string, number>>();
+  const dateMap = new Map<string, Map<string, number>>();
+  const unknownByDay = new Map<string, Set<string>>();
 
   for (const r of providerTrend ?? []) {
     const provider = canonicalizeProvider({ provider: r.provider });
     providerSet.add(provider);
-    const existing = dateMap.get(r.usageDate) ?? {};
-    existing[provider] = (existing[provider] ?? 0) + r.estimatedCostUsd;
+    const existing = dateMap.get(r.usageDate) ?? new Map<string, number>();
+    const validAmount = Number.isFinite(r.estimatedCostUsd);
+    if (validAmount) existing.set(provider, (existing.get(provider) ?? 0) + r.estimatedCostUsd);
     dateMap.set(r.usageDate, existing);
+
+    // Older payloads do not say whether a reported zero was really priced.
+    // A synthetic zero (no row for this provider/date) is safe to hide.
+    if (!validAmount || r.hasUnknownCost === true || (r.estimatedCostUsd === 0 && r.hasUnknownCost !== false)) {
+      const unknown = unknownByDay.get(r.usageDate) ?? new Set<string>();
+      unknown.add(provider);
+      unknownByDay.set(r.usageDate, unknown);
+    }
   }
 
   const providers = [...providerSet];
   const data = dailyTrend.map((d) => ({
     usageDate: d.usageDate,
-    ...Object.fromEntries(providers.map((p) => [p, dateMap.get(d.usageDate)?.[p] ?? 0])),
+    ...Object.fromEntries(providers.map((p) => [p, dateMap.get(d.usageDate)?.get(p) ?? 0])),
   }));
 
-  return { data, providers };
+  return { data, providers, unknownByDay };
 }
