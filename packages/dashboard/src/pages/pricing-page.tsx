@@ -2,24 +2,9 @@ import { useEffect, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { useLayout } from '../components/layout';
 import type { T } from '../i18n';
-
-// ────────────────────────────────────────
-// Types
-// ────────────────────────────────────────
-
-interface ModelPricing {
-  input_per_million_usd: number;
-  output_per_million_usd: number;
-  cached_input_per_million_usd: number | null;
-  cache_write_5m_per_million_usd: number;
-  cache_write_1h_per_million_usd: number;
-}
-
-interface PricingCatalog {
-  version: string;
-  aliases: Record<string, string>;
-  providers: Record<string, Record<string, { models: Record<string, ModelPricing> }>>;
-}
+import {
+  formatPricingRate, parsePricingCatalog, pricingDisplay, type PricingCatalogResponse, type PricingProductResponse,
+} from '../utils/pricing-display';
 
 // ────────────────────────────────────────
 // Provider branding
@@ -99,30 +84,9 @@ const LOGO_COMPONENTS: Record<string, (props: { className?: string }) => JSX.Ele
 // Helpers
 // ────────────────────────────────────────
 
-function formatPrice(value: number | null, treatZeroAsDash = false): string {
-  if (value === null) return '--';
-  if (treatZeroAsDash && value === 0) return '--';
-  if (value === 0) return '$0.00';
-  if (value >= 1) return `$${value.toFixed(2)}`;
-  const s = value.toString();
-  const decimalPart = s.includes('.') ? s.split('.')[1] : '';
-  const minDecimals = 2;
-  const sigDigits = Math.max(minDecimals, decimalPart.length);
-  return `$${value.toFixed(sigDigits)}`;
-}
-
-function countProducts(
-  providers: Record<string, Record<string, { models: Record<string, ModelPricing> }>>,
-): number {
-  return Object.values(providers).reduce((sum, products) => sum + Object.keys(products).length, 0);
-}
-
-function countModels(
-  providers: Record<string, Record<string, { models: Record<string, ModelPricing> }>>,
-): number {
-  return Object.values(providers).reduce(
-    (sum, products) =>
-      sum + Object.values(products).reduce((s, p) => s + Object.keys(p.models).length, 0),
+function countProductModels(products: Record<string, PricingProductResponse>): number {
+  return Object.values(products).reduce(
+    (sum, p) => sum + Object.keys(p.models).length + Object.keys(p.historical_models).length,
     0,
   );
 }
@@ -157,25 +121,23 @@ function StatCard({ label, value, small }: { label: string; value: string | numb
 function ProviderSection({
   provider,
   products,
+  cnyRate,
   collapsed,
   onToggle,
   isDark,
   t,
 }: {
   provider: string;
-  products: Record<string, { models: Record<string, ModelPricing> }>;
+  products: Record<string, PricingProductResponse>;
+  cnyRate: number | null;
   collapsed: boolean;
   onToggle: () => void;
   isDark: boolean;
   t: T;
 }) {
   const brandColor = getBrandColor(provider, isDark);
-  const isAnthropic = provider.toLowerCase() === 'anthropic';
   const productCount = Object.keys(products).length;
-  const modelCount = Object.values(products).reduce(
-    (sum, p) => sum + Object.keys(p.models).length,
-    0,
-  );
+  const modelCount = countProductModels(products);
   const displayName = provider.charAt(0).toUpperCase() + provider.slice(1);
   const LogoComponent = LOGO_COMPONENTS[provider.toLowerCase()];
 
@@ -221,8 +183,8 @@ function ProviderSection({
             <ProductTable
               key={product}
               product={product}
-              models={def.models}
-              isAnthropic={isAnthropic}
+              pricing={def}
+              cnyRate={cnyRate}
               t={t}
             />
           ))}
@@ -234,16 +196,31 @@ function ProviderSection({
 
 function ProductTable({
   product,
-  models,
-  isAnthropic,
+  pricing,
+  cnyRate,
   t,
 }: {
   product: string;
-  models: Record<string, ModelPricing>;
-  isAnthropic: boolean;
+  pricing: PricingProductResponse;
+  cnyRate: number | null;
   t: T;
 }) {
-  const sortedModels = Object.entries(models).sort(([a], [b]) => a.localeCompare(b));
+  const sortedModels = [
+    ...Object.entries(pricing.models).map(([model, value]) => ({ model, historical: false, periods: pricingDisplay(value, cnyRate) })),
+    ...Object.entries(pricing.historical_models).map(([model, value]) => ({ model, historical: true, periods: pricingDisplay(value, cnyRate) })),
+  ].sort((a, b) => a.model.localeCompare(b.model));
+  const periods = sortedModels.flatMap(({ model, historical, periods }) =>
+    periods.map((period) => ({ model, historical, ...period })),
+  );
+  const rows = periods.flatMap(({ rows }) => rows);
+  const columns = [
+    ['input_per_million', t.inputPrice, true],
+    ['cached_input_per_million', t.cacheHitPrice, true],
+    ['cache_write_per_million', t.cacheWrite, rows.some((r) => r.genericCacheWrite)],
+    ['cache_write_5m_per_million', t.cacheWrite5m, rows.some((r) => r.rates.cache_write_5m_per_million !== null)],
+    ['cache_write_1h_per_million', t.cacheWrite1h, rows.some((r) => r.rates.cache_write_1h_per_million !== null)],
+    ['output_per_million', t.outputPrice, true],
+  ] as const;
 
   return (
     <div>
@@ -262,54 +239,41 @@ function ProductTable({
               <th className="border-b border-slate-100 px-3 py-2 text-left text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:border-white/[0.06] dark:text-slate-500">
                 MODEL
               </th>
-              <th className="border-b border-slate-100 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:border-white/[0.06] dark:text-slate-500">
-                {t.inputPrice.toUpperCase()}
-              </th>
-              <th className="border-b border-slate-100 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:border-white/[0.06] dark:text-slate-500">
-                {t.cacheHitPrice.toUpperCase()}
-              </th>
-              {isAnthropic && (
-                <>
-                  <th className="border-b border-slate-100 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:border-white/[0.06] dark:text-slate-500">
-                    {t.cacheWrite5m.toUpperCase()}
-                  </th>
-                  <th className="border-b border-slate-100 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:border-white/[0.06] dark:text-slate-500">
-                    {t.cacheWrite1h.toUpperCase()}
-                  </th>
-                </>
-              )}
-              <th className="border-b border-slate-100 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:border-white/[0.06] dark:text-slate-500">
-                {t.outputPrice.toUpperCase()}
-              </th>
+              {columns.map(([field, label, show]) => show && (
+                <th key={field} className="border-b border-slate-100 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:border-white/[0.06] dark:text-slate-500">
+                  {label.toUpperCase()}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
-            {sortedModels.map(([model, pricing]) => (
-              <tr key={model} className="group">
-                <td className="border-b border-slate-50 px-3 py-2 font-mono text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
-                  {model}
+            {periods.flatMap(({ model, historical, from, to, before, rows }) => rows.map(({ bounds, rates }, i) => (
+              <tr key={`${historical ? 'history' : 'catalog'}:${model}:${from ?? ''}:${i}`} className="group">
+                <td className="border-b border-slate-50 px-3 py-2 text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
+                  {i === 0 && <span className="font-mono">{model}</span>}
+                  {i === 0 && (historical || from || to || before) && (
+                    <div className="max-w-[13rem] whitespace-normal text-[11px] text-slate-500 dark:text-slate-400 sm:max-w-none">
+                      {[
+                        historical && t.historicalPrice,
+                        from && `${t.priceEffectiveFrom} ${from}`,
+                        to && `${t.priceEffectiveTo} ${to}`,
+                        before && `${t.priceBefore} ${before}`,
+                      ].filter(Boolean).join(' · ')}
+                    </div>
+                  )}
+                  {bounds && (
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {t.inputTokens}: <span className="tabular-nums">{bounds}</span>
+                    </div>
+                  )}
                 </td>
-                <td className="border-b border-slate-50 px-3 py-2 text-right tabular-nums text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
-                  {formatPrice(pricing.input_per_million_usd)}
-                </td>
-                <td className="border-b border-slate-50 px-3 py-2 text-right tabular-nums text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
-                  {formatPrice(pricing.cached_input_per_million_usd)}
-                </td>
-                {isAnthropic && (
-                  <>
-                    <td className="border-b border-slate-50 px-3 py-2 text-right tabular-nums text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
-                      {formatPrice(pricing.cache_write_5m_per_million_usd)}
-                    </td>
-                    <td className="border-b border-slate-50 px-3 py-2 text-right tabular-nums text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
-                      {formatPrice(pricing.cache_write_1h_per_million_usd)}
-                    </td>
-                  </>
-                )}
-                <td className="border-b border-slate-50 px-3 py-2 text-right tabular-nums text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
-                  {formatPrice(pricing.output_per_million_usd)}
-                </td>
+                {columns.map(([field, , show]) => show && (
+                  <td key={field} className="border-b border-slate-50 px-3 py-2 text-right tabular-nums text-[13px] text-slate-700 group-last:border-b-0 dark:border-white/[0.04] dark:text-slate-400">
+                    {formatPricingRate(rates[field])}
+                  </td>
+                ))}
               </tr>
-            ))}
+            )))}
           </tbody>
         </table>
       </div>
@@ -389,10 +353,9 @@ function AliasesSection({
 // ────────────────────────────────────────
 
 export function PricingPage() {
-  const { locale, t, isDark } = useLayout();
-  const [catalog, setCatalog] = useState<PricingCatalog | null>(null);
+  const { t, isDark } = useLayout();
+  const [catalog, setCatalog] = useState<PricingCatalogResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     let cancelled = false;
@@ -400,7 +363,7 @@ export function PricingPage() {
       try {
         const res = await fetch('/api/v1/public/pricing');
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data: PricingCatalog = await res.json();
+        const data = parsePricingCatalog(await res.json());
         if (!cancelled) setCatalog(data);
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
@@ -408,9 +371,6 @@ export function PricingPage() {
     })();
     return () => { cancelled = true; };
   }, []);
-
-  const toggle = (provider: string) =>
-    setCollapsed((prev) => ({ ...prev, [provider]: !prev[provider] }));
 
   // Loading
   if (!catalog && !error) {
@@ -433,7 +393,17 @@ export function PricingPage() {
     );
   }
 
-  if (!catalog) return null;
+  return catalog ? <PricingCatalogView catalog={catalog} isDark={isDark} t={t} /> : null;
+}
+
+export function PricingCatalogView({ catalog, isDark, t }: {
+  catalog: PricingCatalogResponse;
+  isDark: boolean;
+  t: T;
+}) {
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const toggle = (provider: string) =>
+    setCollapsed((prev) => ({ ...prev, [provider]: !prev[provider] }));
 
   // Sort providers by defined order
   const sortedProviders = Object.entries(catalog.providers).sort(([a], [b]) => {
@@ -451,8 +421,8 @@ export function PricingPage() {
       >
         <StatCard label={t.pricingVersion} value={catalog.version} small />
         <StatCard label={t.providers} value={Object.keys(catalog.providers).length} />
-        <StatCard label={t.products} value={countProducts(catalog.providers)} />
-        <StatCard label={t.models} value={countModels(catalog.providers)} />
+        <StatCard label={t.products} value={sortedProviders.reduce((sum, [, p]) => sum + Object.keys(p).length, 0)} />
+        <StatCard label={t.models} value={sortedProviders.reduce((sum, [, p]) => sum + countProductModels(p), 0)} />
       </div>
 
       {/* Provider sections */}
@@ -465,6 +435,7 @@ export function PricingPage() {
           <ProviderSection
             provider={provider}
             products={products}
+            cnyRate={catalog.cnyPerUsd}
             collapsed={!!collapsed[provider]}
             onToggle={() => toggle(provider)}
             isDark={isDark}
@@ -488,7 +459,7 @@ export function PricingPage() {
 
       {/* Footer note */}
       <div className="fade-up pb-2 text-center text-[12px] text-slate-400 dark:text-slate-500">
-        {t.perMillionTokens}
+        {t.perMillionTokens}{catalog.cnyPerUsd !== null && ` · 1 USD = ${catalog.cnyPerUsd} CNY`} · {t.unknownPrice}
       </div>
     </div>
   );
