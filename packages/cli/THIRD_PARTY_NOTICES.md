@@ -1,5 +1,12 @@
 # Third-Party Notices
 
+## vibe-usage
+
+The Antigravity SQLite/protobuf reader adapts the MIT-licensed usage parser
+from [vibe-cafe/vibe-usage](https://github.com/vibe-cafe/vibe-usage), commit
+`ea26f1dc5021d95269dd95783419be4a56047071`, via imetn/aiusage.
+Copyright (c) 2026 VibeCafé. The MIT license text below applies.
+
 ## tokscale
 
 Portions of the Kimi, OpenCode, and Trae local usage parsers, Trae credential decryption,

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { discoverAntigravityRoots, scanAntigravityDates, parseGeneration } from '../antigravity.js';
@@ -673,35 +673,38 @@ describe('parseGeneration protobuf handling', () => {
 
 describe('scanAntigravityDates resilience', () => {
   it('returns empty results when Antigravity is not installed', async () => {
-    const result = await scanAntigravityDates(['2026-02-10'], join(tmpDir, 'missing'));
+    const evidence = { sources: [] as string[] };
+    const result = await scanAntigravityDates(['2026-02-10'], join(tmpDir, 'missing'), undefined, evidence);
     expect(result.get('2026-02-10')).toEqual([]);
+    expect(evidence.sources).toEqual([]);
   });
 
-  it('ignores corrupted databases and keeps scanning the healthy ones', async () => {
+  it('rejects the entire scan even if the healthy database was read first', async () => {
     const baseDir = join(tmpDir, 'antigravity');
     await mkdir(join(baseDir, 'conversations'), { recursive: true });
-    await writeFile(join(baseDir, 'conversations', 'broken.db'), 'not a sqlite database');
+    await writeFile(join(baseDir, 'conversations', 'z-broken.db'), 'not a sqlite database');
     await writeConversationDb(baseDir, 'session-a', {
       trajectory: trajectoryMetadata({ createdAtMs: CREATED_AT_MS }),
       generations: [simpleGeneration({ responseId: 'resp-1' })],
     });
 
-    const usageDate = localDateKey(new Date(CREATED_AT_MS));
-    const [breakdown] = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
-    expect(breakdown.eventCount).toBe(1);
-    expect(breakdown.inputTokens).toBe(2000);
+    await expect(scanAntigravityDates(['2026-02-10'], baseDir)).rejects.toThrow(/database/);
   });
 
-  it('ignores databases without a gen_metadata table and empty gen_metadata', async () => {
+  it('rejects unrecognized schema but permits a readable empty database', async () => {
     const baseDir = join(tmpDir, 'antigravity');
     await writeConversationDb(baseDir, 'session-a', { withoutGenTable: true, trajectory: trajectoryMetadata({ createdAtMs: CREATED_AT_MS }) });
     await writeConversationDb(baseDir, 'session-b', { generations: [], trajectory: trajectoryMetadata({ createdAtMs: CREATED_AT_MS }) });
 
     const usageDate = localDateKey(new Date(CREATED_AT_MS));
-    expect((await scanAntigravityDates([usageDate], baseDir)).get(usageDate)).toEqual([]);
+    await expect(scanAntigravityDates([usageDate], baseDir)).rejects.toThrow(/schema/);
+    await rm(conversationDbPath(baseDir, 'session-a'));
+    const evidence = { sources: [] as string[] };
+    expect((await scanAntigravityDates([usageDate], baseDir, undefined, evidence)).get(usageDate)).toEqual([]);
+    expect(evidence.sources).toEqual([expect.stringMatching(/^[0-9a-f]{64}$/)]);
   });
 
-  it('skips individual malformed generations without dropping the session', async () => {
+  it('rejects individual malformed generations instead of certifying partial rows', async () => {
     const baseDir = join(tmpDir, 'antigravity');
     await writeConversationDb(baseDir, 'session-a', {
       trajectory: trajectoryMetadata({ createdAtMs: CREATED_AT_MS }),
@@ -714,9 +717,28 @@ describe('scanAntigravityDates resilience', () => {
     });
 
     const usageDate = localDateKey(new Date(CREATED_AT_MS));
-    const [breakdown] = (await scanAntigravityDates([usageDate], baseDir)).get(usageDate) ?? [];
-    expect(breakdown.eventCount).toBe(2);
-    expect(breakdown.inputTokens).toBe(30);
+    await expect(scanAntigravityDates([usageDate], baseDir)).rejects.toThrow(/protobuf/);
+  });
+
+  it('rejects exclusive locks and malformed WAL, then reads committed WAL frames', async () => {
+    const path = await writeConversationDb(tmpDir, 'locked', { trajectory: trajectoryMetadata({createdAtMs:CREATED_AT_MS}) });
+    const db = new DatabaseSync(path);
+    try {
+      db.exec('BEGIN EXCLUSIVE');
+      await expect(scanAntigravityDates(['2026-02-10'], tmpDir)).rejects.toThrow(/locked/);
+      db.exec('ROLLBACK; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+      db.prepare('INSERT INTO gen_metadata(idx,data) VALUES(0,?)').run(simpleGeneration());
+      expect((await scanAntigravityDates(['2026-02-10'], tmpDir)).get('2026-02-10')?.[0].eventCount).toBe(1);
+    } finally { db.close(); }
+    await writeFile(path+'-wal', 'bad WAL');
+    await expect(scanAntigravityDates(['2026-02-10'], tmpDir)).rejects.toThrow(/WAL/);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not classify unreadable history as not installed', async () => {
+    const dir = join(tmpDir, 'conversations');
+    await mkdir(dir); await chmod(dir, 0);
+    try { await expect(scanAntigravityDates(['2026-02-10'], tmpDir)).rejects.toThrow(/EACCES/); }
+    finally { await chmod(dir, 0o700); }
   });
 
   it('ignores .db-wal / .db-shm sidecars and unrelated files', async () => {

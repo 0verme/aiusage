@@ -17,8 +17,8 @@
 
 ## 新日志写入规则
 
-- 常规 `aiusage sync --from ... --to ...` 扫描所有启用的工具；`sync --tool` 会拒绝。完整日期的每日行和 breakdown 在 D1 batch 中一起替换，同一设备同一天重复上传保持幂等。
-- `aiusage import` 是明确的产品级部分导入。Worker 只替换 `productScope` 内的行，并从当天全部产品 breakdown 重新汇总；仅当 D1 已有完整基准日时才接受。migration `0008_snapshot_completeness.sql` 将旧行视为未验证，必须先完整 sync 一次；没有完整基准日时返回 `BASE_SNAPSHOT_MISSING`。
+- 常规 `aiusage sync --from ... --to ...` 扫描所有启用的工具；`sync --tool` 会拒绝。每日行和明细在同一 D1 batch 中写入。`0009` 起按来源保护旧行；Antigravity 须满足[事件覆盖与版本契约](./antigravity-snapshot-safety.md)，不凭整日完整标记直接删除。
+- `aiusage import` 是明确的产品级部分导入。`0009` 起 Worker 只在 `productScope` 内新增导入行，完全相同的导入可重放；同键用量不同或来源不明返回 `IMPORT_COLLISION`，不再先删产品。每日汇总从保留的全部 breakdown 计算；仅当 D1 已有完整基准日时才接受。migration `0008_snapshot_completeness.sql` 将旧行视为未验证，必须先完整 sync 一次；没有完整基准日时返回 `BASE_SNAPSHOT_MISSING`。
 - Overview API 保留 token 定价与设备/日期快照诊断，首页聚焦用量与费用。旧日期在 `0008` 默认是未验证；完整 sync 后才纳入完整快照比例。选择某个 provider/model 时，快照比例仍按当前设备和日期范围计算，因为完整性属于整日维度。
 - output / reasoning 互斥规则按数据源定义。Codex 新 scanner 将原始 output 拆为不含 reasoning 的 output 与 reasoning 两桶，并额外记录 `source_output_tokens`；旧 Codex 行若没有语义标志，按原始 output 已含 reasoning 处理。其它供应商不做全局扣减。
 - Pi 日志中的 `usage.cost` 保留为客户端原始估算，Worker 仍以共享目录计算主金额；这不能证明供应商实际扣费。

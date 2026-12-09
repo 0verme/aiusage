@@ -46,7 +46,7 @@ beforeEach(async () => {
   requests = [];
   respond = () => 200;
   server = createServer(async (req, res) => {
-    if (req.url !== '/api/v1/ingest/daily') { res.writeHead(404).end(); return; }
+    if (req.url !== '/api/v2/ingest/daily') { res.writeHead(404).end(); return; }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     const upload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Upload;
@@ -118,6 +118,24 @@ function holdResponse() {
 }
 
 describe('packaged CLI / loopback ingest', () => {
+  it('binds evidence to the pre-scan revision; a corrupt second source never uploads the healthy part', async () => {
+    await event('2026-10-11T12:00:00Z');
+    const root = join(home, '.gemini', 'antigravity');
+    const session = join(root, 'brain', 'fixture-private-id');
+    await mkdir(session, { recursive: true });
+    await writeFile(join(session, 'task.md.metadata.json'), JSON.stringify({ updatedAt:'2026-10-11T12:00:00Z' }));
+    expect((await launch(['sync','--yesterday']).done).code).toBe(0);
+    const payload = requests[0].days[0];
+    expect(payload).toMatchObject({ antigravitySnapshot: { version:1, revision:1, sources:[expect.stringMatching(/^[a-f0-9]{64}$/)] } });
+    expect(payload.breakdowns).toEqual(expect.arrayContaining([expect.objectContaining({ product:'antigravity', antigravityEvents:[[expect.stringMatching(/^[a-f0-9]{64}$/),0,0,0,0,0]] })]));
+    expect(JSON.stringify(payload)).not.toContain('fixture-private-id');
+    const dir = join(root, 'conversations'); await mkdir(dir); await writeFile(join(dir,'broken.db'), 'bad db');
+    expect((await launch(['sync','--yesterday']).done).code).toBe(1);
+    expect(requests).toHaveLength(1);
+    await rm(join(dir,'broken.db'));
+    expect((await launch(['sync','--yesterday']).done).code).toBe(0);
+    expect(requests[1].days[0]).toMatchObject({antigravitySnapshot:{revision:3}});
+  });
   it('does not admit concurrent initial contenders or let a loser upload', async () => {
     await event('2026-10-11T12:00:00Z');
     const held = holdResponse();

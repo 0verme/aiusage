@@ -15,7 +15,13 @@ import {
 	PRICING_VERSION,
 } from "../utils/pricing.js";
 import { mergeCanonicalModelRows } from "../utils/model-aggregation.js";
+import { InvalidSnapshot, prepareSnapshot, SnapshotConflict } from './antigravity-snapshot.js';
 import type { Env } from "../types.js";
+
+// The historical PK cannot represent two independent imports in the same bucket.
+// Accept exact retransmission, but surface a collision instead of reporting a lost import as success.
+const IMPORT_CONFLICT = `ON CONFLICT DO UPDATE SET ingest_source='collision'
+  WHERE ingest_source <> 'import' OR ${['event_count','input_tokens','cached_input_tokens','cache_write_tokens','output_tokens','reasoning_output_tokens','extra_metrics_json','reported_cost_usd','reported_cost_source'].map(c => `daily_usage_breakdown.${c} IS NOT excluded.${c}`).join(' OR ')}`;
 
 interface PreparedBreakdown {
 	breakdown: IngestBreakdown;
@@ -135,7 +141,12 @@ export async function handleIngest(
 
 	const body = await request.json<IngestPayload>();
 	if (!Array.isArray(body.days)) return jsonError(400, "INVALID_PAYLOAD", "days must be an array");
+	const v2 = new URL(request.url).pathname === '/api/v2/ingest/daily';
 	for (const day of body.days) {
+		if (!Array.isArray(day.breakdowns) || !/^\d{4}-\d{2}-\d{2}$/.test(day.usageDate)) return jsonError(400, 'INVALID_DAY', 'Invalid day');
+		if (v2 && typeof day.snapshotComplete !== 'boolean') return jsonError(400, 'INVALID_DAY', 'v2 requires an explicit scan or import');
+		if (day.antigravitySnapshot !== undefined && (!v2 || !day.antigravitySnapshot)) return jsonError(400, 'INVALID_SNAPSHOT', 'Use v2 for snapshot evidence');
+		if (v2 && !day.antigravitySnapshot && day.breakdowns.some(b => b.product === 'antigravity')) return jsonError(400, 'INVALID_SNAPSHOT', 'Missing scan evidence');
 		if (day.snapshotComplete === false) {
 			const scope = day.productScope;
 			if (!Array.isArray(scope) || scope.length === 0) {
@@ -189,15 +200,16 @@ export async function handleIngest(
 
 	for (const day of body.days) {
 		const isPartialDay = day.snapshotComplete === false;
-		const costStatuses: CostStatus[] = [];
+		if (!isPartialDay && !day.breakdowns.length && !day.antigravitySnapshot) continue; // empty, no coverage
+		let snapshot: Awaited<ReturnType<typeof prepareSnapshot>> | undefined;
+		try {
+			if (day.antigravitySnapshot) snapshot = await prepareSnapshot(env.DB, tokenPayload.deviceId, day);
+		} catch (error) {
+			if (error instanceof InvalidSnapshot) return jsonError(400, 'INVALID_SNAPSHOT', error.message);
+			if (error instanceof SnapshotConflict) return jsonError(409, 'SNAPSHOT_CONFLICT', error.message);
+			throw error;
+		}
 		const breakdownsByKey = new Map<string, PreparedBreakdown>();
-		let dayTotalCost = 0;
-		let dayTotalEvents = 0;
-		let dayTotalInput = 0;
-		let dayTotalCachedInput = 0;
-		let dayTotalCacheWrite = 0;
-		let dayTotalOutput = 0;
-		let dayTotalReasoning = 0;
 
 		// 按 breakdown 写入
 		for (const b of day.breakdowns) {
@@ -222,24 +234,16 @@ export async function handleIngest(
 				pricingModelKey,
 				project: b.project || "unknown",
 			});
-			const key = [
+			const dimensions = [
 				canonicalBreakdown.provider,
 				canonicalBreakdown.product,
 				canonicalBreakdown.channel,
 				canonicalBreakdown.model,
 				canonicalBreakdown.pricingModelKey,
 				canonicalBreakdown.project,
-			].join("\0");
+			];
+			const key = JSON.stringify(dimensions);
 			const existing = breakdownsByKey.get(key);
-
-			costStatuses.push(cost.costStatus);
-			dayTotalCost += cost.estimatedCostUsd;
-			dayTotalEvents += b.eventCount;
-			dayTotalInput += b.inputTokens;
-			dayTotalCachedInput += b.cachedInputTokens;
-			dayTotalCacheWrite += b.cacheWriteTokens;
-			dayTotalOutput += b.outputTokens;
-			dayTotalReasoning += b.reasoningOutputTokens;
 
 			if (existing) {
 				mergePreparedBreakdown(existing, {
@@ -262,76 +266,18 @@ export async function handleIngest(
 			}
 		}
 
-		const dayCostStatus = getWorstCostStatus(costStatuses);
-
-		const dayCostSource = combineCostSources(
-			[...breakdownsByKey.values()].map((prepared) => prepared.cost.costSource),
-		);
-		const statements = [];
-		if (isPartialDay) {
-			statements.push(env.DB.prepare(`
-				INSERT INTO daily_usage (device_id, usage_date, created_at, updated_at)
-				VALUES (?, ?, ?, ?)
-				ON CONFLICT (device_id, usage_date) DO NOTHING
-			`).bind(tokenPayload.deviceId, day.usageDate, now, now));
-			const scope = day.productScope!;
-			const placeholders = scope.map(() => "?").join(", ");
-			statements.push(env.DB.prepare(`
-				DELETE FROM daily_usage_breakdown
-				WHERE device_id = ? AND usage_date = ? AND product IN (${placeholders})
-			`).bind(tokenPayload.deviceId, day.usageDate, ...scope));
-		} else {
-			statements.push(env.DB.prepare(`
-				INSERT INTO daily_usage
-				  (device_id, usage_date, event_count, input_tokens, cached_input_tokens,
-				   cache_write_tokens, output_tokens, reasoning_output_tokens,
-				   estimated_cost_usd, cost_status, pricing_version, cost_source,
-				   top_project_by_cost, top_project_cost_usd, top_model_by_cost, top_model_cost_usd,
-				   snapshot_complete, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-				ON CONFLICT (device_id, usage_date)
-				DO UPDATE SET
-				  event_count = excluded.event_count,
-				  input_tokens = excluded.input_tokens,
-				  cached_input_tokens = excluded.cached_input_tokens,
-				  cache_write_tokens = excluded.cache_write_tokens,
-				  output_tokens = excluded.output_tokens,
-				  reasoning_output_tokens = excluded.reasoning_output_tokens,
-				  estimated_cost_usd = excluded.estimated_cost_usd,
-				  cost_status = excluded.cost_status,
-				  pricing_version = excluded.pricing_version,
-				  cost_source = excluded.cost_source,
-				  top_project_by_cost = excluded.top_project_by_cost,
-				  top_project_cost_usd = excluded.top_project_cost_usd,
-				  top_model_by_cost = excluded.top_model_by_cost,
-				  top_model_cost_usd = excluded.top_model_cost_usd,
-				  snapshot_complete = 1,
-				  updated_at = excluded.updated_at
-			`).bind(
-				tokenPayload.deviceId,
-				day.usageDate,
-				dayTotalEvents,
-				dayTotalInput,
-				dayTotalCachedInput,
-				dayTotalCacheWrite,
-				dayTotalOutput,
-				dayTotalReasoning,
-				Math.round(dayTotalCost * 10000) / 10000,
-				dayCostStatus,
-				PRICING_VERSION,
-				dayCostSource,
-				"pending",
-				0,
-				"pending",
-				0,
-				now,
-				now,
-			));
-			// Replacing a complete snapshot removes prior rows for every tool.
-			statements.push(env.DB.prepare(`
-				DELETE FROM daily_usage_breakdown
-				WHERE device_id = ? AND usage_date = ?
-			`).bind(tokenPayload.deviceId, day.usageDate));
+		const statements = [...snapshot?.statements ?? []];
+		if (!isPartialDay) {
+			statements.push(env.DB.prepare(`INSERT INTO daily_usage (device_id, usage_date, snapshot_complete, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?) ON CONFLICT (device_id, usage_date) DO UPDATE SET snapshot_complete = MAX(snapshot_complete, excluded.snapshot_complete)
+			`).bind(tokenPayload.deviceId, day.usageDate, day.breakdowns.length ? 1 : 0, now, now));
+			// Never infer ownership from channel, project=unknown or its privacy encoding.
+			// A pre-migration row could be an independent import. Leave it untouched.
+			const products = [...new Set(day.breakdowns.map(b => b.product).filter(p => p !== 'antigravity'))];
+			if (v2 && products.length) statements.push(env.DB.prepare(`DELETE FROM daily_usage_breakdown
+				WHERE device_id=? AND usage_date=? AND product IN (SELECT value FROM json_each(?))
+				AND product <> 'antigravity' AND ingest_source='scanner' AND prior_estimated_cost_usd IS NULL
+			`).bind(tokenPayload.deviceId, day.usageDate, JSON.stringify(products)));
 		}
 
 		for (const {
@@ -373,6 +319,10 @@ export async function handleIngest(
 					: rawProject);
 			const projectAlias = b.projectAlias ?? null;
 
+			const managed = !!snapshot && b.product === 'antigravity';
+			const legacyLocal = !isPartialDay && b.product === 'antigravity' && ['cli','ide'].includes(b.channel) && !managed;
+			const independent = isPartialDay || b.channel === 'api' || (b.product === 'antigravity' && !managed && !legacyLocal);
+			const source = independent ? 'import' : managed ? 'antigravity-local' : v2 ? 'scanner' : 'legacy';
 			statements.push(env.DB.prepare(`
         INSERT INTO daily_usage_breakdown
           (device_id, usage_date, provider, product, channel, model, project,
@@ -380,28 +330,10 @@ export async function handleIngest(
            event_count, session_count, input_tokens, cached_input_tokens, cache_write_tokens,
            output_tokens, reasoning_output_tokens, output_tokens_includes_reasoning,
            estimated_cost_usd, cost_status, cost_source, reported_cost_usd, reported_cost_source,
-           pricing_version, extra_metrics_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (device_id, usage_date, provider, product, channel, model, project)
-        DO UPDATE SET
-          project_display = excluded.project_display,
-          project_alias = excluded.project_alias,
-          event_count = excluded.event_count,
-          session_count = excluded.session_count,
-          input_tokens = excluded.input_tokens,
-          cached_input_tokens = excluded.cached_input_tokens,
-          cache_write_tokens = excluded.cache_write_tokens,
-          output_tokens = excluded.output_tokens,
-          reasoning_output_tokens = excluded.reasoning_output_tokens,
-          output_tokens_includes_reasoning = excluded.output_tokens_includes_reasoning,
-          estimated_cost_usd = excluded.estimated_cost_usd,
-          cost_status = excluded.cost_status,
-          cost_source = excluded.cost_source,
-          reported_cost_usd = excluded.reported_cost_usd,
-          reported_cost_source = excluded.reported_cost_source,
-          pricing_version = excluded.pricing_version,
-          extra_metrics_json = excluded.extra_metrics_json,
-          updated_at = excluded.updated_at
+           pricing_version, extra_metrics_json, created_at, updated_at, ingest_source)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE ${legacyLocal ? 'NOT EXISTS (SELECT 1 FROM antigravity_heads WHERE device_id=? AND usage_date=?)' : 'true'}
+        ${managed ? '' : source === 'import' ? IMPORT_CONFLICT : 'ON CONFLICT DO NOTHING'}
       `)
 				.bind(
 					tokenPayload.deviceId,
@@ -430,55 +362,37 @@ export async function handleIngest(
 					JSON.stringify(extraMetrics),
 					now,
 					now,
+					source,
+					...(legacyLocal ? [tokenPayload.deviceId, day.usageDate] : []),
 			));
 		}
 
-		if (isPartialDay) {
-			statements.push(env.DB.prepare(`
-				UPDATE daily_usage
-				SET event_count = (SELECT COALESCE(SUM(event_count), 0) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?),
-				    input_tokens = (SELECT COALESCE(SUM(input_tokens), 0) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?),
-				    cached_input_tokens = (SELECT COALESCE(SUM(cached_input_tokens), 0) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?),
-				    cache_write_tokens = (SELECT COALESCE(SUM(cache_write_tokens), 0) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?),
-				    output_tokens = (SELECT COALESCE(SUM(output_tokens), 0) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?),
-				    reasoning_output_tokens = (SELECT COALESCE(SUM(reasoning_output_tokens), 0) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?),
-				    estimated_cost_usd = (SELECT ROUND(COALESCE(SUM(estimated_cost_usd), 0), 4) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?),
-				    cost_status = CASE
-				      WHEN EXISTS (SELECT 1 FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ? AND cost_status = 'unavailable') THEN 'unavailable'
-				      WHEN EXISTS (SELECT 1 FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ? AND cost_status = 'estimated') THEN 'estimated'
-				      ELSE 'exact' END,
-				    cost_source = CASE
-				      WHEN (SELECT COUNT(DISTINCT cost_source) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?) > 1 THEN 'mixed'
-				      ELSE COALESCE((SELECT MIN(cost_source) FROM daily_usage_breakdown WHERE device_id = ? AND usage_date = ?), 'legacy_unknown') END,
-				    pricing_version = ?, updated_at = ?
-				WHERE device_id = ? AND usage_date = ?
-			`).bind(
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				tokenPayload.deviceId, day.usageDate,
-				PRICING_VERSION, now, tokenPayload.deviceId, day.usageDate,
-			));
+		// Incoming totals exclude retained history/imports. Sum the committed row set once.
+		statements.push(env.DB.prepare(`UPDATE daily_usage SET
+			(event_count, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+			 reasoning_output_tokens, estimated_cost_usd, cost_status, cost_source) = (
+			 SELECT COALESCE(SUM(event_count),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cached_input_tokens),0),
+			 COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_output_tokens),0),
+			 ROUND(COALESCE(SUM(estimated_cost_usd),0),4), CASE WHEN MAX(cost_status='unavailable') THEN 'unavailable'
+			 WHEN MAX(cost_status='estimated') THEN 'estimated' ELSE 'exact' END,
+			 CASE WHEN COUNT(DISTINCT cost_source)>1 THEN 'mixed' ELSE COALESCE(MIN(cost_source),'legacy_unknown') END
+			 FROM daily_usage_breakdown WHERE device_id=?1 AND usage_date=?2),
+			 pricing_version=?3, updated_at=?4, ingest_id=lower(hex(randomblob(16)))
+			 WHERE device_id=?1 AND usage_date=?2`).bind(tokenPayload.deviceId, day.usageDate, PRICING_VERSION, now));
+		if (day.activity !== undefined) statements.push(...activityStatements(env, tokenPayload.deviceId, day.usageDate, day.activity.items, now));
+		try {
+			if (!snapshot?.replay) await env.DB.batch(statements);
+		} catch (error) {
+			if (/import_collision/.test(String(error))) return jsonError(409, 'IMPORT_COLLISION', 'Existing row has different usage or unverifiable provenance');
+			if (!snapshot || !/antigravity_(coverage|identity|order)|UNIQUE constraint failed/.test(String(error))) throw error;
+			// A concurrent byte-identical retry may have won after our pre-read.
+			const committed = await env.DB.prepare('SELECT digest FROM antigravity_heads WHERE device_id=? AND usage_date=?')
+				.bind(tokenPayload.deviceId, day.usageDate).first<string>('digest');
+			if (committed !== snapshot.digest) return jsonError(409, 'SNAPSHOT_CONFLICT', 'Scan conflicts with retained history or a concurrent scan; rescan before retrying');
 		}
-		await env.DB.batch(statements);
 
-		if (!isPartialDay || day.activity !== undefined) {
-			await replaceActivityMetrics(
-				env,
-				tokenPayload.deviceId,
-				day.usageDate,
-				day.activity?.items ?? [],
-				now,
-			);
-		}
+		const summary = await env.DB.prepare('SELECT estimated_cost_usd, cost_status, ingest_id FROM daily_usage WHERE device_id=? AND usage_date=?')
+			.bind(tokenPayload.deviceId, day.usageDate).first<{estimated_cost_usd:number; cost_status:CostStatus; ingest_id:string}>();
 
 		// 计算 top project / model 并回填 daily_usage
 		const topProject = await env.DB.prepare(`
@@ -508,24 +422,23 @@ export async function handleIngest(
 		await env.DB.prepare(`
       UPDATE daily_usage
       SET top_project_by_cost = ?, top_project_cost_usd = ?,
-          top_model_by_cost = ?, top_model_cost_usd = ?,
-          updated_at = ?
-      WHERE device_id = ? AND usage_date = ?
+          top_model_by_cost = ?, top_model_cost_usd = ?
+      WHERE device_id = ? AND usage_date = ? AND ingest_id = ?
     `)
 			.bind(
 				topProject?.project ?? "unknown",
 				topProject?.total_cost ?? 0,
 				topModel?.value ?? "unknown",
 				topModel?.estimatedCostUsd ?? 0,
-				now,
 				tokenPayload.deviceId,
 				day.usageDate,
+				summary?.ingest_id ?? null,
 			)
 			.run();
 
 		costSummary[day.usageDate] = {
-			estimatedCostUsd: Math.round(dayTotalCost * 10000) / 10000,
-			costStatus: dayCostStatus,
+			estimatedCostUsd: summary?.estimated_cost_usd ?? 0,
+			costStatus: summary?.cost_status ?? 'unavailable',
 		};
 	}
 
@@ -544,19 +457,14 @@ export async function handleIngest(
 	return jsonNoStore({ daysProcessed: body.days.length, costSummary });
 }
 
-export async function replaceActivityMetrics(
+export function activityStatements(
 	env: Env,
 	deviceId: string,
 	usageDate: string,
 	items: IngestActivityItem[],
 	now: string,
-): Promise<void> {
-	try {
-		await env.DB.prepare(
-			"DELETE FROM daily_activity_breakdown WHERE device_id = ? AND usage_date = ?",
-		)
-			.bind(deviceId, usageDate)
-			.run();
+): D1PreparedStatement[] {
+	const statements = [env.DB.prepare('DELETE FROM daily_activity_breakdown WHERE device_id = ? AND usage_date = ?').bind(deviceId, usageDate)];
 
 		for (const item of items) {
 			const count = Math.max(0, Math.floor(Number(item.count ?? 0)));
@@ -575,7 +483,7 @@ export async function replaceActivityMetrics(
 					? rawProject.split("/").filter(Boolean).pop() || "unknown"
 					: rawProject);
 
-			await env.DB.prepare(`
+			statements.push(env.DB.prepare(`
         INSERT INTO daily_activity_breakdown
           (device_id, usage_date, provider, product, source, project,
            project_display, project_alias, kind, name, confidence, event_count,
@@ -597,11 +505,7 @@ export async function replaceActivityMetrics(
 					count,
 					now,
 					now,
-				)
-				.run();
+				));
 		}
-	} catch (error) {
-		if (String(error).includes("daily_activity_breakdown")) return;
-		throw error;
-	}
+	return statements;
 }

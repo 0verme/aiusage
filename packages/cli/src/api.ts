@@ -79,7 +79,7 @@ export async function uploadDailyUsage(
   daysProcessed: number;
   costSummary: Record<string, { estimatedCostUsd: number; costStatus: string }>;
 }> {
-  return requestJson(`${apiBaseUrl}/api/v1/ingest/daily`, {
+  return requestJson(`${apiBaseUrl}/api/v2/ingest/daily`, {
     method: 'POST',
     signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     headers: {

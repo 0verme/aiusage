@@ -45,11 +45,16 @@ export interface IngestDay {
   snapshotComplete?: boolean;
   /** For intentional partial imports, replace only these products and merge the whole-day summary. */
   productScope?: Product[];
+  /** Local Antigravity reader v1, scoped to this device/day. No assertion about imports. */
+  antigravitySnapshot?: { version: 1; writer: string; revision: number; sources: string[] };
   breakdowns: IngestBreakdown[];
   activity?: IngestActivityDay;
 }
 
+export type AntigravityEvent = [idHash: string, input: number, cached: number, write: number, output: number, reasoning: number];
+
 export interface IngestBreakdown {
+  antigravityEvents?: AntigravityEvent[];
   provider: Provider;
   product: Product;
   channel: Channel;
