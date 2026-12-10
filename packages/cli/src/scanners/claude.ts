@@ -1,10 +1,11 @@
 import { createReadStream } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { basename, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { IngestBreakdown } from '@aiusage/shared';
 import { inferProviderFromModel, normalizeModelName, runWithConcurrency, type ProjectFields } from './utils.js';
-import { getClaudeProjectDirs } from './claude-paths.js';
+import { findClaudeSessionFiles, getClaudeProjectDirs, type ClaudeSessionFile } from './claude-paths.js';
+import { claudeUsageGroup, resolveClaudeUsage, sessionKey, type ClaudeUsageRecord, type ClaudeUsageSnapshot } from './claude-usage.js';
 
 const FILE_CONCURRENCY = 16;
 const MAX_LINE_BYTES = 64 * 1024 * 1024; // 64 MB
@@ -14,7 +15,7 @@ interface ClaudeRecord {
   requestId?: string;
   uuid?: string;
   sessionId?: string;
-  type?: string;
+  isSidechain?: boolean;
   cwd?: string;
   costUSD?: number;
   providerId?: string;
@@ -38,33 +39,6 @@ interface ClaudeRecord {
       speed?: 'standard' | 'fast';
     };
   };
-}
-
-interface ClaudeUsageSnapshot {
-  input: number;
-  cached: number;
-  cacheWrite: number;
-  cache5m: number;
-  cache1h: number;
-  output: number;
-  costUSD: number;
-}
-
-interface ClaudeSeenUsage {
-  breakdown: IngestBreakdown;
-  snapshot: ClaudeUsageSnapshot;
-}
-
-interface ClaudeSource {
-  projectsDir: string;
-  fallbackProvider: string;
-}
-
-async function getClaudeSources(claudeDir?: string): Promise<ClaudeSource[]> {
-  return Promise.all(getClaudeProjectDirs({ explicitProjectsDir: claudeDir }).map(async projectsDir => ({
-    projectsDir,
-    fallbackProvider: await readEndpointProvider(projectsDir),
-  })));
 }
 
 async function readEndpointProvider(projectsDir: string): Promise<string> {
@@ -109,227 +83,149 @@ export async function scanClaudeDates(
   claudeDir?: string,
   projectAliases?: Record<string, string>,
 ): Promise<Map<string, IngestBreakdown[]>> {
-  const targetDateSet = new Set(targetDates);
-  const groupedByDate = new Map<string, Map<string, IngestBreakdown>>();
-  for (const targetDate of targetDateSet) groupedByDate.set(targetDate, new Map());
+  const days = new Map<string, Map<string, { breakdown: IngestBreakdown; sessions: Set<string> }>>();
+  for (const day of targetDates) days.set(day, new Map());
+  if (!days.size) return new Map();
 
-  const sources = await getClaudeSources(claudeDir);
-
-  // Claude Code 某些代理/兼容模型没有 requestId，但仍会把同一 messageId
-  // 复制到父会话和 sidechain 文件；此时退化为 message.id 去重。
-  const processedHashes = new Map<string, ClaudeSeenUsage>();
-
-  // Track distinct sessions per "date|model|project" group
-  const sessionSets = new Map<string, Set<string>>();
-
-  // 收集所有 { filePath, projectFields } 对
-  const fileJobs: { filePath: string; projectFields: ProjectFields; fallbackProvider: string }[] = [];
-
-  for (const { projectsDir: baseDir, fallbackProvider } of sources) {
-    let projectDirs: string[];
-    try {
-      projectDirs = await readdir(baseDir);
-    } catch {
-      continue;
-    }
-
-    for (const projDir of projectDirs) {
-      const projectPath = join(baseDir, projDir);
-      const fields = resolveProject(projectPath, projectAliases);
-
-      const jsonlFiles: string[] = [];
-      try {
-        await walkForJsonl(projectPath, jsonlFiles);
-      } catch {
-        continue;
-      }
-
-      for (const filePath of jsonlFiles) {
-        fileJobs.push({ filePath, projectFields: fields, fallbackProvider });
-      }
+  const sources = await getClaudeProjectDirs({ explicitProjectsDir: claudeDir });
+  const profiles = new Map<string, { provider: string; order: number }>();
+  const files: ClaudeSessionFile[] = [];
+  for await (const file of findClaudeSessionFiles(sources)) {
+    files.push(file);
+    if (!profiles.has(file.projectsDir)) {
+      profiles.set(file.projectsDir, { provider: await readEndpointProvider(file.projectsDir), order: profiles.size });
     }
   }
-  fileJobs.sort((a, b) => a.filePath.localeCompare(b.filePath));
 
-  // 并发流式处理文件，直接聚合到 groupedByDate
-  await runWithConcurrency(fileJobs, FILE_CONCURRENCY, async (job) => {
-    await processJsonlFile(job.filePath, job.projectFields, job.fallbackProvider, targetDateSet, projectAliases, groupedByDate, processedHashes, sessionSets);
+  const messages = new Map<string, ClaudeUsageRecord[]>();
+  const targetDateSet = new Set(days.keys());
+  await runWithConcurrency(files, FILE_CONCURRENCY, async (file) => {
+    await processJsonlFile(file, profiles.get(file.projectsDir)!, projectAliases, targetDateSet, (record, messageId) => {
+      if (!messageId) {
+        aggregate(record, record.snapshot, sessionKey(record));
+        return;
+      }
+      const key = claudeUsageGroup(record, messageId);
+      const versions = messages.get(key);
+      if (versions) versions.push(record);
+      else messages.set(key, [record]);
+    });
   });
-
-  // Assign session counts from collected sessionSets
-  for (const [usageDate, grouped] of groupedByDate.entries()) {
-    for (const [key, breakdown] of grouped.entries()) {
-      const sessionSetKey = `${usageDate}|${key}`;
-      breakdown.sessionCount = sessionSets.get(sessionSetKey)?.size ?? 0;
-    }
+  for (const versions of messages.values()) {
+    for (const { record, snapshot, sessionKey } of resolveClaudeUsage(versions)) aggregate(record, snapshot, sessionKey);
   }
 
-  return new Map(
-    [...groupedByDate.entries()].map(([usageDate, grouped]) => [usageDate, [...grouped.values()]]),
-  );
+  return new Map([...days].map(([date, groups]) => [date, [...groups.values()].map(({ breakdown, sessions }) => ({
+    ...breakdown, sessionCount: sessions.size,
+  }))]));
+
+  function aggregate(record: ClaudeUsageRecord, snapshot: ClaudeUsageSnapshot, sessionKey: string) {
+    const { usageDate, provider, rawModel, model, fields } = record;
+    const groups = days.get(usageDate)!;
+    const key = JSON.stringify([provider, rawModel, model, fields.project]);
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        sessions: new Set(),
+        breakdown: {
+          provider, product: 'claude-code', channel: 'cli', model,
+          // Keep model identity and client cost provenance separate from the pricing key.
+          ...(rawModel !== model ? { rawModel, pricingModelKey: model } : {}),
+          ...fields,
+          eventCount: 0, inputTokens: 0, cachedInputTokens: 0,
+          cacheWriteTokens: 0, cacheWrite5mTokens: 0, cacheWrite1hTokens: 0,
+          outputTokens: 0, reasoningOutputTokens: 0, costUSD: 0, costSource: 'client_estimate',
+        },
+      };
+      groups.set(key, group);
+    }
+    group.sessions.add(sessionKey);
+    const b = group.breakdown;
+    b.eventCount++;
+    b.inputTokens += snapshot.input;
+    b.cachedInputTokens += snapshot.cached;
+    b.cacheWriteTokens += snapshot.cacheWrite;
+    b.cacheWrite5mTokens = (b.cacheWrite5mTokens ?? 0) + snapshot.cache5m;
+    b.cacheWrite1hTokens = (b.cacheWrite1hTokens ?? 0) + snapshot.cache1h;
+    b.outputTokens += snapshot.output;
+    b.costUSD = (b.costUSD ?? 0) + snapshot.costUSD;
+  }
 }
 
-/** 流式逐行读取单个 JSONL 文件，避免全量加载到内存 */
+/** Stream JSONL, keeping only the accounting metadata for the requested days. */
 async function processJsonlFile(
-  filePath: string,
-  fallbackFields: ProjectFields,
-  fallbackProvider: string,
-  targetDateSet: Set<string>,
-  projectAliases: Record<string, string> | undefined,
-  groupedByDate: Map<string, Map<string, IngestBreakdown>>,
-  processedHashes: Map<string, ClaudeSeenUsage>,
-  sessionSets: Map<string, Set<string>>,
+  { filePath, projectDir }: ClaudeSessionFile,
+  profile: { provider: string; order: number },
+  aliases: Record<string, string> | undefined,
+  targetDates: ReadonlySet<string>,
+  accept: (record: ClaudeUsageRecord, messageId: string | undefined) => void,
 ): Promise<void> {
-  // Derive fallback sessionId from filename (e.g. "abc-123.jsonl" → "abc-123")
-  const fallbackSessionId = filePath.replace(/^.*[\\/]/, '').replace(/\.jsonl$/, '');
+  const fileName = basename(filePath, '.jsonl');
+  const parts = relative(projectDir, filePath).split(sep);
+  const subagentIndex = parts.lastIndexOf('subagents');
+  const inSubagents = subagentIndex > 0;
+  // parent.jsonl and parent/subagents/agent.jsonl share a file owner.
+  const ownerPath = inSubagents ? join(projectDir, ...parts.slice(0, subagentIndex)) : filePath.slice(0, -'.jsonl'.length);
+  const fallbackFields = resolveProject(projectDir, aliases);
   const input = createReadStream(filePath, { encoding: 'utf-8' });
   try {
-    const rl = createInterface({
-      input,
-      crlfDelay: Infinity,
-    });
-
+    const rl = createInterface({ input, crlfDelay: Infinity });
     for await (const line of rl) {
-      if (!line) continue;
-
-      // 大行保护
-      if (Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
-
-      let record: ClaudeRecord;
+      if (!line || Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
+      let record: ClaudeRecord | null;
       try {
         record = JSON.parse(line);
       } catch {
         continue;
       }
-
-      const ts = parseTimestamp(record.timestamp);
-      if (!ts) continue;
+      const ts = parseTimestamp(record?.timestamp);
+      if (!record || !ts) continue;
       const usageDate = toDateKey(ts);
-      if (!targetDateSet.has(usageDate)) continue;
-
+      if (!targetDates.has(usageDate)) continue;
       const message = record.message;
       if (!message?.usage) continue;
-
-      // 过滤合成消息
-      const rawModel = message.model ?? 'unknown';
+      const rawModel = typeof message.model === 'string' ? message.model : 'unknown';
       if (rawModel === '<synthetic>') continue;
-
-      // 标准记录用 messageId:requestId；兼容模型缺 requestId 时用 message.id。
-      const messageId = message.id;
-      const requestId = record.requestId;
-      const hash = messageId
-        ? (requestId ? `${messageId}:${requestId}` : `message:${messageId}`)
-        : undefined;
 
       const usage = message.usage;
       let model = normalizeModelName(rawModel);
       if (usage.speed === 'fast') model = `${model}-fast`;
-      const provider = resolveClaudeProvider(record, rawModel, fallbackProvider);
-      const recordFields = record.cwd ? resolveProject(record.cwd, projectAliases) : fallbackFields;
-      const sessionId = record.sessionId ?? fallbackSessionId;
-      const costUSD = record.costUSD ?? 0;
-
+      const provider = resolveClaudeProvider(record, rawModel, profile.provider);
+      const isSidechain = inSubagents || record.isSidechain === true;
+      const cwd = nonEmptyString(record.cwd);
+      const sessionId = nonEmptyString(record.sessionId);
+      const requestId = nonEmptyString(record.requestId);
       const cacheCreation = usage.cache_creation;
-      let cache5m = cacheCreation?.ephemeral_5m_input_tokens ?? 0;
-      const cache1h = cacheCreation?.ephemeral_1h_input_tokens ?? 0;
-      // 无明细时退化到总量
-      if (cache5m === 0 && cache1h === 0 && (usage.cache_creation_input_tokens ?? 0) > 0) {
-        cache5m = usage.cache_creation_input_tokens!;
-      }
+      let cache5m = clampToken(cacheCreation?.ephemeral_5m_input_tokens);
+      const cache1h = clampToken(cacheCreation?.ephemeral_1h_input_tokens);
+      const cacheSplit = cache5m + cache1h > 0;
+      const cacheWrite = clampToken(usage.cache_creation_input_tokens) || cache5m + cache1h;
+      if (!cacheSplit) cache5m = cacheWrite;
 
-      const grouped = groupedByDate.get(usageDate);
-      if (!grouped) continue;
-
-      const snapshot: ClaudeUsageSnapshot = {
-        input: clampToken(usage.input_tokens),
-        cached: clampToken(usage.cache_read_input_tokens),
-        cacheWrite: clampToken(usage.cache_creation_input_tokens)
-          || clampToken(cache5m) + clampToken(cache1h),
-        cache5m: clampToken(cache5m),
-        cache1h: clampToken(cache1h),
-        output: clampToken(usage.output_tokens),
-        costUSD: clampToken(costUSD),
-      };
-      const cacheWriteTokens = snapshot.cacheWrite;
-      const seen = hash ? processedHashes.get(hash) : undefined;
-      if (seen) {
-        mergeClaudeDuplicate(seen, snapshot);
-        continue;
-      }
-      // Keep the source model separate from the pricing key. This prevents a
-      // date-qualified raw model from disappearing during scanner aggregation.
-      const key = `${provider}|${rawModel}|${model}|${recordFields.project}`;
-
-      // Track distinct sessions per group
-      const sessionSetKey = `${usageDate}|${key}`;
-      if (!sessionSets.has(sessionSetKey)) sessionSets.set(sessionSetKey, new Set());
-      sessionSets.get(sessionSetKey)!.add(sessionId);
-
-      const existing = grouped.get(key);
-      if (existing) {
-        existing.eventCount += 1;
-        existing.inputTokens += snapshot.input;
-        existing.cachedInputTokens += snapshot.cached;
-        existing.cacheWriteTokens += cacheWriteTokens;
-        existing.cacheWrite5mTokens = (existing.cacheWrite5mTokens ?? 0) + snapshot.cache5m;
-        existing.cacheWrite1hTokens = (existing.cacheWrite1hTokens ?? 0) + snapshot.cache1h;
-        existing.outputTokens += snapshot.output;
-        existing.costUSD = (existing.costUSD ?? 0) + snapshot.costUSD;
-        if (hash) processedHashes.set(hash, { breakdown: existing, snapshot });
-      } else {
-        const breakdown: IngestBreakdown = {
-          provider,
-          product: 'claude-code',
-          channel: 'cli',
-          model,
-          ...(rawModel !== model ? { rawModel, pricingModelKey: model } : {}),
-          project: recordFields.project,
-          projectDisplay: recordFields.projectDisplay,
-          projectAlias: recordFields.projectAlias,
-          eventCount: 1,
-          inputTokens: snapshot.input,
-          cachedInputTokens: snapshot.cached,
-          cacheWriteTokens,
-          cacheWrite5mTokens: snapshot.cache5m,
-          cacheWrite1hTokens: snapshot.cache1h,
-          outputTokens: snapshot.output,
-          reasoningOutputTokens: 0,
-          costUSD: snapshot.costUSD,
-        costSource: 'client_estimate',
-        };
-        grouped.set(key, breakdown);
-        if (hash) processedHashes.set(hash, { breakdown, snapshot });
-      }
+      accept({
+        usageDate, time: ts.getTime(), uuid: nonEmptyString(record.uuid), sessionId, requestId,
+        fileOwner: ownerPath, filePath, sourceOrder: profile.order, isSidechain,
+        // Prefer the parent transcript over a sidechain or renamed mirror.
+        // Resolve ties independently of I/O order.
+        rank: (isSidechain ? 8 : fileName === sessionId ? 0 : 4)
+          + (cwd ? 0 : 2) + (requestId ? 0 : 1),
+        rawModel, model, provider, fields: cwd ? resolveProject(cwd, aliases) : fallbackFields,
+        snapshot: {
+          input: clampToken(usage.input_tokens), cached: clampToken(usage.cache_read_input_tokens),
+          cacheWrite, cache5m, cache1h, cacheSplit,
+          output: clampToken(usage.output_tokens), costUSD: clampToken(record.costUSD),
+        },
+      }, nonEmptyString(message.id));
     }
   } catch {
-    // 文件在扫描期间被移动、归档或损坏时跳过该文件。
+    // The file may have been moved or made unreadable during the scan.
   } finally {
     input.destroy();
   }
 }
 
-function mergeClaudeDuplicate(seen: ClaudeSeenUsage, incoming: ClaudeUsageSnapshot): void {
-  const incomingHasNewerCacheWrite = incoming.cacheWrite > seen.snapshot.cacheWrite;
-  const merged: ClaudeUsageSnapshot = {
-    input: Math.max(seen.snapshot.input, incoming.input),
-    cached: Math.max(seen.snapshot.cached, incoming.cached),
-    cacheWrite: Math.max(seen.snapshot.cacheWrite, incoming.cacheWrite),
-    cache5m: incomingHasNewerCacheWrite ? incoming.cache5m : seen.snapshot.cache5m,
-    cache1h: incomingHasNewerCacheWrite ? incoming.cache1h : seen.snapshot.cache1h,
-    output: Math.max(seen.snapshot.output, incoming.output),
-    costUSD: Math.max(seen.snapshot.costUSD, incoming.costUSD),
-  };
-  const breakdown = seen.breakdown;
-  breakdown.inputTokens += merged.input - seen.snapshot.input;
-  breakdown.cachedInputTokens += merged.cached - seen.snapshot.cached;
-  breakdown.cacheWrite5mTokens = (breakdown.cacheWrite5mTokens ?? 0)
-    + merged.cache5m - seen.snapshot.cache5m;
-  breakdown.cacheWrite1hTokens = (breakdown.cacheWrite1hTokens ?? 0)
-    + merged.cache1h - seen.snapshot.cache1h;
-  breakdown.cacheWriteTokens += merged.cacheWrite - seen.snapshot.cacheWrite;
-  breakdown.outputTokens += merged.output - seen.snapshot.output;
-  breakdown.costUSD = (breakdown.costUSD ?? 0) + merged.costUSD - seen.snapshot.costUSD;
-  seen.snapshot = merged;
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
 function clampToken(value: number | undefined): number {
@@ -337,13 +233,13 @@ function clampToken(value: number | undefined): number {
 }
 
 function resolveClaudeProvider(record: ClaudeRecord, model: string, fallbackProvider: string): string {
-  const explicit = (
+  const explicit = nonEmptyString(
     record.message?.providerId
     ?? record.message?.provider_id
     ?? record.message?.provider
     ?? record.providerId
     ?? record.provider_id
-    ?? record.provider
+    ?? record.provider,
   )?.trim().toLowerCase();
   const prefix = model.trim().toLowerCase().match(/^([a-z0-9_-]+)\//)?.[1];
   const inferred = prefix ?? inferProviderFromModel(model, 'unknown');
@@ -355,13 +251,9 @@ function resolveClaudeProvider(record: ClaudeRecord, model: string, fallbackProv
 }
 
 function parseTimestamp(value?: string): Date | null {
-  if (!value) return null;
-  try {
-    const d = new Date(value);
-    return isNaN(d.getTime()) ? null : d;
-  } catch {
-    return null;
-  }
+  if (typeof value !== 'string' || !value) return null;
+  const date = new Date(value);
+  return isNaN(date.getTime()) ? null : date;
 }
 
 function toDateKey(date: Date): string {
@@ -371,25 +263,9 @@ function toDateKey(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-function extractProjectFromCwd(cwd: string): string {
-  const parts = cwd.split('/').filter(Boolean);
-  return parts[parts.length - 1] || 'unknown';
-}
-
 function resolveProject(rawPath: string, aliases?: Record<string, string>): ProjectFields {
-  const project = extractProjectFromCwd(rawPath);
+  const parts = rawPath.split(/[\\/]/).filter(Boolean);
+  const project = parts[parts.length - 1] || 'unknown';
   const alias = aliases?.[rawPath] ?? aliases?.[project];
   return { project: rawPath, projectDisplay: project, projectAlias: alias };
-}
-
-async function walkForJsonl(dir: string, result: string[]): Promise<void> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await walkForJsonl(fullPath, result);
-    } else if (entry.name.endsWith('.jsonl')) {
-      result.push(fullPath);
-    }
-  }
 }

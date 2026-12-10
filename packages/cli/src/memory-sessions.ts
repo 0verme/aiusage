@@ -144,7 +144,7 @@ async function collectClaudeFiles(
   configuredProjectsDirs?: string[],
 ): Promise<Array<{ filePath: string; fallbackCwd: string }>> {
   const jobs: Array<{ filePath: string; fallbackCwd: string }> = [];
-  for (const baseDir of getClaudeProjectDirs({ configuredProjectsDirs })) {
+  for (const baseDir of await getClaudeProjectDirs({ configuredProjectsDirs, discoverExtraProfiles: false })) {
     let entries;
     try {
       entries = await readdir(baseDir, { withFileTypes: true });

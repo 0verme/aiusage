@@ -5,6 +5,7 @@ import { readConfig, getConfigPath } from './config.js';
 import { fetchHealth } from './api.js';
 import { getScheduleStatus } from './schedule.js';
 import { discoverAntigravityRoots } from './scanners/antigravity.js';
+import { findClaudeSessionFiles, getClaudeProjectDirs } from './scanners/claude-paths.js';
 import { getCodexBaseDir } from './scanners/codex.js';
 import { resolveKimiCodeHome } from './scanners/kimi.js';
 import { detectOpenCodeSqliteRuntime, resolveOpenCodeSources } from './scanners/opencode.js';
@@ -41,6 +42,7 @@ const msgs = {
     notInstalled: 'Not installed',
     installedNoData: 'Installed, no usage data yet',
     hasData: (n: number) => `${n} session${n > 1 ? 's' : ''} found`,
+    claudeFiles: (n: number) => `${n} session file${n === 1 ? '' : 's'} found`,
     openCodeData: (dbs: number, legacy: number) => `${dbs} database(s), ${legacy} legacy message(s) found`,
     openCodeSqliteUnavailable: 'Database found, but this Node version requires the system sqlite3 executable',
     schedule: 'Schedule',
@@ -71,6 +73,7 @@ const msgs = {
     notInstalled: '未安装',
     installedNoData: '已安装，暂无使用数据',
     hasData: (n: number) => `发现 ${n} 个会话`,
+    claudeFiles: (n: number) => `发现 ${n} 个会话文件`,
     openCodeData: (dbs: number, legacy: number) => `发现 ${dbs} 个数据库、${legacy} 条旧版消息`,
     openCodeSqliteUnavailable: '已发现数据库，但当前 Node 版本需要安装系统 sqlite3 才能读取',
     schedule: '定时同步',
@@ -177,9 +180,17 @@ export async function runDoctor(lang: Lang = 'zh'): Promise<Check[]> {
   // 工具检测
   const g3 = s.groupTools;
   const home = homedir();
-  const antigravityDirs = await discoverAntigravityRoots(undefined, home);
+  const [claudeDirs, antigravityDirs] = await Promise.all([
+    getClaudeProjectDirs({ homeDir: home }), discoverAntigravityRoots(undefined, home),
+  ]);
+  let claudeFiles = 0;
+  for await (const _ of findClaudeSessionFiles(claudeDirs)) claudeFiles++;
+  checks.push({
+    group: g3, name: 'Claude Code', status: claudeFiles ? 'ok' : 'warn',
+    message: claudeFiles ? s.claudeFiles(claudeFiles) : claudeDirs.length ? s.installedNoData : s.notInstalled,
+  });
+
   const tools: ToolDef[] = [
-    { dirs: [join(home, '.config', 'claude', 'projects'), join(home, '.claude', 'projects')], label: 'Claude Code', exts: ['.jsonl'] },
     { dirs: [getCodexBaseDir()], label: 'Codex CLI', exts: ['.jsonl'] },
     { dirs: [join(home, 'Library', 'Application Support', 'Cursor', 'User', 'globalStorage')], label: 'Cursor', exts: ['.vscdb'] },
     { dirs: [join(home, '.copilot', 'session-state'), join(home, '.copilot', 'otel')], label: 'Copilot CLI', exts: ['.jsonl'] },

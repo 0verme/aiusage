@@ -549,7 +549,7 @@ async function scanClaudeActivity(
 ): Promise<ScanResult> {
   const acc = createAccumulator(targetDates, options.projectAliases);
   const fileJobs: { filePath: string; projectFields: ProjectFields }[] = [];
-  for (const baseDir of getClaudeProjectDirs({ configuredProjectsDirs: options.claudeProjectsDirs })) {
+  for (const baseDir of await getClaudeProjectDirs({ configuredProjectsDirs: options.claudeProjectsDirs })) {
     let projectDirs;
     try {
       projectDirs = await readdir(baseDir, { withFileTypes: true });

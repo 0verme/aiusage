@@ -18,7 +18,7 @@ differ, rather than treating every local record as billable token usage.
 
 | Tool | Sources and compatibility behavior |
 | ------ | ------------------------------------ |
-| Claude Code | `~/.config/claude/projects/` and `~/.claude/projects/` JSONL; deduplicates parent/sidechain replays, merges streaming snapshots per token field, and honors wrapper providers. Aggregate `stats-cache.json` is intentionally not converted into guessed per-message usage. |
+| Claude Code | Default and named profiles, `CLAUDE_CONFIG_DIR`, and Claude Desktop Cowork session JSONL. Counts distinct billing requests, deduplicates parent/sidechain and mirror copies, and merges streaming snapshots. Aggregate `stats-cache.json` is not converted into per-message usage. |
 | Codex CLI | Active and archived `~/.codex` sessions (`.jsonl` and streamed `.jsonl.zst`); fork-aware replay boundaries, inherited baselines, `last_token_usage`, and total-delta fallback. Zstandard logs require Node 22.15+ or 23.8+. |
 | Cursor | Reads the local `state.vscdb` credential and requests Cursor's token-strategy usage CSV; the database is snapshotted when locked. |
 | Copilot CLI | OpenTelemetry JSONL under `~/.copilot/otel/` plus `session-state` shutdown totals; granular inference spans supersede same-trace aggregates. |
@@ -101,7 +101,9 @@ aiusage report --no-emoji               # disable emoji in title
 aiusage report --json                   # JSON output
 ```
 
-Reads data from local tool data directories including `~/.claude/projects` (Claude Code), `~/.codex` (Codex), Cursor local state plus usage export, VS Code Copilot Chat logs, and `~/.gemini/antigravity` (Antigravity).
+Reads data from local tool data directories including Claude Code projects, `~/.codex` (Codex), Cursor local state plus usage export, VS Code Copilot Chat logs, and `~/.gemini/antigravity` (Antigravity).
+
+Claude usage discovery and `doctor` share the same file search. `CLAUDE_CONFIG_DIR` accepts comma-separated configuration roots and is additive to `~/.config/claude`, `~/.claude` and immediate `~/.claude-*` profiles. Cowork discovery looks for `.claude/projects` at up to eight levels below Desktop's `Claude/local-agent-mode-sessions` (macOS Application Support, Windows `%APPDATA%`, or Linux `$XDG_CONFIG_HOME`/`~/.config`). It skips workspace payload directories and does not follow nested symlinks. Configured and named profile aliases are resolved by realpath; missing or inaccessible roots are skipped. Only regular `.jsonl` files inside project directories are candidates, including nested archives regardless of modification time. `doctor` counts files, not deduplicated billing sessions. This does not expand Work Memory's default source locations, and Claude usage scanning does not upload prompt or transcript content.
 
 **Compact mode** (default) shows Sources and Daily tables with merged Cache column and 2-decimal cost. **Detail mode** (`--detail`) expands all columns (CacheRead, CacheWrite, Reasoning), adds Top Models and Pricing Notes sections, and shows 4-decimal cost.
 
