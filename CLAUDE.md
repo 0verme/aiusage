@@ -114,16 +114,4 @@ CLI 扫描器位于 `packages/cli/src/scanners/`，每个 AI 工具一个文件�
 
 ## 部署
 
-### Dashboard + Worker
-
-CI 自动部署（push to main）：Dashboard 构建 → 静态资源复制到 worker/public/ → wrangler deploy。
-
-需要的 GitHub Secrets：`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`。
-
-### CLI 发布
-
-CI 自动发布（push to main 且版本号变更）：构建 → npm publish。
-
-需要的 GitHub Secret：`NPM_TOKEN`。
-
-发布前更新 `packages/cli/package.json` 中的版本号。
+PR 和普通 main push 只运行 CI。生产 D1 迁移与 Worker 部署走 `Deploy production` 手动工作流；CLI、pricing 各自通过 `Release npm package` 选择准确版本发行。凭据配置、审批、预检与恢复边界见[生产发布手册](docs/production-release.md)。
