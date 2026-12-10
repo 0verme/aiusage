@@ -21,7 +21,7 @@ import {
   upsertTarget,
   writeConfig,
 } from './config.js';
-import { defaultLookbackDays, enrollDevice, fetchHealth, uploadDailyUsage, uploadMemory } from './api.js';
+import { ApiRequestError, defaultLookbackDays, enrollDevice, fetchHealth, uploadDailyUsage, uploadMemory } from './api.js';
 import { disableSchedule, enableSchedule, EXTERNAL_SCHEDULER, getScheduleStatus, parseInterval } from './schedule.js';
 import { runDoctor } from './doctor.js';
 import { getVersion } from './version.js';
@@ -608,6 +608,7 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
     const auth = { siteId: target.siteId, deviceId, deviceAlias: config.deviceAlias, deviceToken: target.deviceToken };
     let totalProcessed = 0;
     const allCostSummary: Record<string, { estimatedCostUsd: number; costStatus: string }> = {};
+    const dayConflicts: string[] = [];
 
     try {
       for (let i = 0; i < batches.length; i += 1) {
@@ -616,11 +617,25 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
         if (batches.length > 1) {
           console.log(`  批次 ${i + 1}/${batches.length}: ${batch[0].usageDate} ~ ${batch[batch.length - 1].usageDate}`);
         }
-        const response = await uploadDailyUsage(target.apiBaseUrl, auth, batch);
-        if (plan && response.daysProcessed !== batch.length) throw new Error('服务端未确认完整批次 / Incomplete upload acknowledgement');
-        totalProcessed += response.daysProcessed;
-        Object.assign(allCostSummary, response.costSummary);
+        try {
+          const response = await uploadDailyUsage(target.apiBaseUrl, auth, batch);
+          if (plan && response.daysProcessed !== batch.length) throw new Error('服务端未确认完整批次 / Incomplete upload acknowledgement');
+          totalProcessed += response.daysProcessed;
+          Object.assign(allCostSummary, response.costSummary);
+        } catch (error) {
+          if (!plan || !(error instanceof ApiRequestError) || error.status !== 409
+              || !['SCAN_CONFLICT', 'SNAPSHOT_CONFLICT', 'IMPORT_COLLISION'].includes(error.code ?? '')) throw error;
+          // Server commits per day. Retry individually with the same payload/revision
+          // so a rejected day doesn't block unrelated dates (including the next T+1).
+          if (batch.length > 1) {
+            batches.splice(i, 1, ...batch.map(day => [day]));
+            i -= 1;
+          } else {
+            dayConflicts.push(`${batch[0].usageDate}: ${error.message}`);
+          }
+        }
       }
+      if (dayConflicts.length) throw new Error(dayConflicts.join('; '));
       if (memoryPayload && config.memory?.mode === 'cloud') {
         checkTimezone();
         await uploadMemory(target.apiBaseUrl, auth, memoryPayload);

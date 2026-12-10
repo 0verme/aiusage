@@ -15,6 +15,7 @@ let server: Server;
 let port: number;
 let requests: Upload[];
 let respond: (upload: Upload, target: string) => number | Promise<number>;
+let errorCode: string | undefined;
 const cleanups: Array<() => void> = [];
 const clockFile = () => join(home, 'clock.txt');
 const owners = () => join(home, '.aiusage', 'config.json.sync-owners');
@@ -45,6 +46,7 @@ beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'aiusage 模拟 HOME '));
   requests = [];
   respond = () => 200;
+  errorCode = undefined;
   server = createServer(async (req, res) => {
     if (req.url !== '/api/v2/ingest/daily') { res.writeHead(404).end(); return; }
     const chunks: Buffer[] = [];
@@ -54,7 +56,7 @@ beforeEach(async () => {
     const status = await respond(upload, req.headers.authorization ?? '');
     if (status === 0) { res.destroy(); return; } // offline / lost connection
     res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-      daysProcessed: upload.days.length, costSummary: {}, error: { message: 'fixture unavailable' },
+      daysProcessed: upload.days.length, costSummary: {}, error: { code: errorCode, message: 'fixture unavailable' },
     }));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -241,6 +243,20 @@ describe('packaged CLI / loopback ingest', () => {
       ['2026-10-12'], ['2026-10-11'], ['2026-10-11', '2026-10-12'],
     ]);
     expect((await config()).targets?.[0].scheduledSync).toBeUndefined();
+  }, 12_000);
+
+  it('keeps a scheduled conflict pending but still uploads later clean days', async () => {
+    await event('2026-10-11T12:00:00Z');
+    errorCode = 'SCAN_CONFLICT';
+    respond = upload => upload.days.some(day => day.usageDate === '2026-10-11') ? 409 : 200;
+    expect(await launch(['sync', '--scheduled', 'closed']).done).toMatchObject({ code: 1, err: expect.stringContaining('SCAN_CONFLICT') });
+    await clock('2026-10-13T12:00:00Z');
+    await event('2026-10-12T12:00:00Z');
+    expect(await launch(['sync', '--scheduled', 'closed']).done).toMatchObject({ code: 1, err: expect.stringContaining('2026-10-11') });
+    expect(requests.map(req => req.days.map(day => day.usageDate))).toEqual([
+      ['2026-10-11'], ['2026-10-11', '2026-10-12'], ['2026-10-11'], ['2026-10-12'],
+    ]);
+    expect((await config()).targets?.[0].scheduledSync?.through).toBe('2026-10-10');
   }, 12_000);
 
   it('retries a first failed run after missed triggers without resending old dates to a healthy target', async () => {

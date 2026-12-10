@@ -40,6 +40,12 @@ interface ApiErrorResponse {
   };
 }
 
+export class ApiRequestError extends Error {
+  constructor(readonly status: number, readonly code?: string, message?: string) {
+    super(code ? `${code}: ${message ?? `HTTP ${status}`}` : message ?? `请求失败 (${status})`);
+  }
+}
+
 export async function fetchHealth(apiBaseUrl: string): Promise<HealthResponse> {
   return requestJson<HealthResponse>(`${apiBaseUrl}/api/v1/health`);
 }
@@ -150,7 +156,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const error = (data as ApiErrorResponse | null)?.error;
-    throw new Error(error?.message ?? `请求失败 (${response.status})`);
+    throw new ApiRequestError(response.status, error?.code, error?.message);
   }
 
   if (!data) {

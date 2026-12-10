@@ -46,6 +46,70 @@ beforeAll(async () => {
 afterAll(async () => {await local?.dispose(); if(dir) await rm(dir,{recursive:true,force:true});});
 
 describe('authenticated ingest on local D1', () => {
+  const scan = (model = 'gpt-5.6-sol', inputTokens = 100): IngestBreakdown => ({
+    product:'codex', provider:'openai', channel:'cli', model, project:'unknown', eventCount:1,
+    inputTokens, cachedInputTokens:0, cacheWriteTokens:0, outputTokens:20, reasoningOutputTokens:0,
+  });
+  const scanDay = (...breakdowns: IngestBreakdown[]): IngestDay => ({usageDate:date, snapshotComplete:true, breakdowns});
+
+  it.each([1,2])('v%s reports legacy same-key token growth without committing any part of the conflicted day', async v => {
+    const id = await device(`legacy-growth-${v}`);
+    expect((await post(id, scanDay(scan()), 1)).status).toBe(200);
+    expect((await post(id, scanDay(scan()), v)).status).toBe(200); // lost ACK / exact replay
+    const before = await DB.prepare('SELECT * FROM daily_usage WHERE device_id=?').bind(id).first();
+    const conflict = day(1,[row('new-agy'),scan('new-codex'),scan('gpt-5.6-sol',150)]);
+    const incoming = v === 2 ? conflict : scanDay(scan('new-codex'),scan('gpt-5.6-sol',150));
+    incoming.activity = { items: [{provider:'openai',product:'codex',source:'test',project:'unknown',kind:'user_message',name:'user',confidence:'exact',count:5}] };
+    const response = await post(id, incoming, v);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({error:{code:'SCAN_CONFLICT',message:expect.stringContaining(date)}});
+    expect(await rows(id)).toEqual([{model:'gpt-5.6-sol',input_tokens:100}]);
+    expect(await DB.prepare('SELECT * FROM daily_usage WHERE device_id=?').bind(id).first()).toEqual(before);
+    for (const table of ['antigravity_heads','antigravity_events','daily_activity_breakdown']) {
+      expect(await DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE device_id=?`).bind(id).first('n')).toBe(0);
+    }
+    expect((await post(id,{...scanDay(scan()),usageDate:'2026-10-02'},v)).status).toBe(200);
+    expect(await rows(id,'2026-10-02')).toEqual([{model:'gpt-5.6-sol',input_tokens:100}]);
+  });
+
+  it('rejects cost-only differences on legacy but commits growth and corrected costs on new v2 scanner rows', async () => {
+    const legacy = await device('legacy-cost');
+    const owned = await device('scanner-cost');
+    const costRow = { ...scan(), costUSD:1, costSource:'provider_actual' as const };
+    const corrected = {...costRow, costUSD:2};
+    const costQuery = (id: string) => DB.prepare('SELECT input_tokens, reported_cost_usd, ingest_source FROM daily_usage_breakdown WHERE device_id=?').bind(id).first();
+    expect((await post(legacy,scanDay(costRow),1)).status).toBe(200);
+    const legacyBefore = await costQuery(legacy);
+    expect((await post(legacy,scanDay(corrected),2)).status).toBe(409);
+    expect(await costQuery(legacy)).toEqual(legacyBefore);
+    expect((await post(owned,scanDay(costRow))).status).toBe(200);
+    expect((await post(owned,scanDay(corrected))).status).toBe(200);
+    const grown = {...corrected,inputTokens:200};
+    expect((await post(owned,scanDay(grown))).status).toBe(200);
+    expect((await post(owned,scanDay(grown))).status).toBe(200);
+    expect(await costQuery(owned)).toEqual({input_tokens:200,reported_cost_usd:2,ingest_source:'scanner'});
+    expect(await DB.prepare('SELECT input_tokens FROM daily_usage WHERE device_id=?').bind(owned).first('input_tokens')).toBe(200);
+    expect((await post(owned,scanDay(costRow),1)).status).toBe(409); // older unversioned client
+  });
+
+  it('keeps exact replays distinct from independent imports and protects scanner rows with revaluation baselines', async () => {
+    const id = await device('protected-scanner');
+    expect((await post(id,scanDay(scan()))).status).toBe(200);
+    await DB.prepare('UPDATE daily_usage_breakdown SET prior_estimated_cost_usd=1 WHERE device_id=?').bind(id).run();
+    expect((await post(id,scanDay(scan()))).status).toBe(200);
+    expect((await post(id,scanDay(scan('gpt-5.6-sol',150)))).status).toBe(409);
+    const imported = {...scan(),model:'independent'};
+    const partial = {...scanDay(imported), snapshotComplete:false, productScope:['codex']};
+    expect((await post(id,partial)).status).toBe(200);
+    expect((await post(id,partial)).status).toBe(200);
+    const importCollision = await post(id,{...partial,breakdowns:[scan()]});
+    expect(importCollision.status).toBe(409);
+    expect(await importCollision.json()).toMatchObject({error:{code:'IMPORT_COLLISION'}});
+    const scanCollision = await post(id,scanDay(imported));
+    expect(scanCollision.status).toBe(409);
+    expect(await scanCollision.json()).toMatchObject({error:{code:'SCAN_CONFLICT'}});
+    expect(await rows(id)).toEqual([{model:'gpt-5.6-sol',input_tokens:100},{model:'independent',input_tokens:100}]);
+  });
   it('replaces only witnessed local rows; replay after a lost acknowledgement, stale, pruned and smaller evidence', async () => {
     const id=await device('replace');
     expect((await post(id,day(1,[row('old',[1,2]),row('uncovered',[3],'other')]))).status).toBe(200);
@@ -103,7 +167,9 @@ describe('authenticated ingest on local D1', () => {
     expect((await post(id,day(2,[row('new-day',[55])],'2026-10-02'))).status).toBe(200);
     expect((await post(id,day(3,[row('moved')],'2026-10-02'))).status).toBe(409);
     expect((await post(id,day(2,[row('reassigned',[1],'wrong')]))).status).toBe(409);
-    expect((await post(id,{usageDate:date,breakdowns:[{...old,model:'late',project:'p'}]},1)).status).toBe(200);
+    const late = await post(id,{usageDate:date,breakdowns:[{...old,model:'late',project:'p'}]},1);
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({error:{code:'SCAN_CONFLICT'}});
     expect((await rows(id)).map(r=>r.model)).toEqual(['ag-csv','api','csv','legacy','local','managed']);
     expect(await rows(second)).toEqual([{model:'independent',input_tokens:8}]);
     expect(await rows(id,'2026-10-02')).toEqual([{model:'new-day',input_tokens:8}]);

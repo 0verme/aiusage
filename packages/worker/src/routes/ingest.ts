@@ -23,6 +23,17 @@ import type { Env } from "../types.js";
 const IMPORT_CONFLICT = `ON CONFLICT DO UPDATE SET ingest_source='collision'
   WHERE ingest_source <> 'import' OR ${['event_count','input_tokens','cached_input_tokens','cache_write_tokens','output_tokens','reasoning_output_tokens','extra_metrics_json','reported_cost_usd','reported_cost_source'].map(c => `daily_usage_breakdown.${c} IS NOT excluded.${c}`).join(' OR ')}`;
 
+// Compare persisted usage/cost facts, not whether a row looks like a scanner row.
+// On divergence force the existing NOT NULL constraint to roll back the whole day
+// (including any preceding snapshot, DELETE or INSERT), without a schema migration.
+const SCAN_CONFLICT = `ON CONFLICT DO UPDATE SET ingest_source=NULL
+  WHERE daily_usage_breakdown.ingest_source NOT IN ('legacy','scanner') OR ${[
+	'event_count', 'session_count', 'input_tokens', 'cached_input_tokens', 'cache_write_tokens',
+	'output_tokens', 'reasoning_output_tokens', 'output_tokens_includes_reasoning',
+	'estimated_cost_usd', 'cost_status', 'cost_source', 'reported_cost_usd', 'reported_cost_source',
+	'extra_metrics_json',
+  ].map(c => `daily_usage_breakdown.${c} IS NOT excluded.${c}`).join(' OR ')}`;
+
 interface PreparedBreakdown {
 	breakdown: IngestBreakdown;
 	cost: ReturnType<typeof calculateIngestBreakdownCost>;
@@ -332,9 +343,10 @@ export async function handleIngest(
            output_tokens, reasoning_output_tokens, output_tokens_includes_reasoning,
            estimated_cost_usd, cost_status, cost_source, reported_cost_usd, reported_cost_source,
            pricing_version, extra_metrics_json, created_at, updated_at, ingest_source)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        WHERE ${legacyLocal ? 'NOT EXISTS (SELECT 1 FROM antigravity_heads WHERE device_id=? AND usage_date=?)' : 'true'}
-        ${managed ? '' : source === 'import' ? IMPORT_CONFLICT : 'ON CONFLICT DO NOTHING'}
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ${legacyLocal ? 'CASE WHEN EXISTS (SELECT 1 FROM antigravity_heads WHERE device_id=?1 AND usage_date=?2) THEN NULL ELSE ? END' : '?'}
+        WHERE true
+        ${managed ? '' : independent ? IMPORT_CONFLICT : SCAN_CONFLICT}
       `)
 				.bind(
 					tokenPayload.deviceId,
@@ -364,7 +376,6 @@ export async function handleIngest(
 					now,
 					now,
 					source,
-					...(legacyLocal ? [tokenPayload.deviceId, day.usageDate] : []),
 			));
 		}
 
@@ -384,6 +395,9 @@ export async function handleIngest(
 		try {
 			if (!snapshot?.replay) await env.DB.batch(statements);
 		} catch (error) {
+			if (/NOT NULL constraint failed: daily_usage_breakdown\.ingest_source\b/.test(String(error))) {
+				return jsonError(409, 'SCAN_CONFLICT', `Scan for ${day.usageDate} was not applied: conflicting retained usage/cost or missing Antigravity evidence. Keep the original device and local logs; reconcile the day before retrying.`);
+			}
 			if (/import_collision/.test(String(error))) return jsonError(409, 'IMPORT_COLLISION', 'Existing row has different usage or unverifiable provenance');
 			if (!snapshot || !/antigravity_(coverage|identity|order)|UNIQUE constraint failed/.test(String(error))) throw error;
 			// A concurrent byte-identical retry may have won after our pre-read.
