@@ -1,9 +1,10 @@
 import { open, readdir } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import type { Provider, Product } from '@aiusage/shared';
 import { getCodexBaseDir } from './scanners/codex.js';
-import { getClaudeProjectDirs } from './scanners/claude-paths.js';
+import { findClaudeSessionFiles, getClaudeProjectDirs } from './scanners/claude-paths.js';
+import { claudeHumanPrompt, type ClaudeActivityRecord } from './claude-activity-prompt.js';
 import { resolvePiSessionDirs } from './scanners/pi.js';
 import { dateKey, dateWindowStartMs, filterFilesModifiedSince, inferProviderFromModel, parseTs, resolveProjectFields, runWithConcurrency, walkFiles, type ProjectFields } from './scanners/utils.js';
 import type { ReportRange } from './report.js';
@@ -136,28 +137,12 @@ interface CodexContentBlock {
   text?: string;
 }
 
-interface ClaudeRecord {
-  type?: string;
-  timestamp?: string;
-  cwd?: string;
-  sessionId?: string;
-  uuid?: string;
-  isMeta?: boolean;
-  sourceToolAssistantUUID?: string;
-  sourceToolUseID?: string;
-  toolUseResult?: unknown;
-  message?: {
-    role?: string;
-    content?: ClaudeContentBlock[] | string;
-  };
-}
-
-interface ClaudeContentBlock {
-  type?: string;
-  text?: string;
-  id?: string;
-  name?: string;
-  input?: Record<string, unknown>;
+interface ClaudePromptCandidate {
+  usageDate: string;
+  projectFields: ProjectFields;
+  sessionId: string;
+  rank: number;
+  fileOrder: number;
 }
 
 interface PiLine {
@@ -215,7 +200,7 @@ export async function buildActivityReport(
     totals: {
       exactCount: sumByConfidence(items, 'exact'),
       proxyCount: sumByConfidence(items, 'proxy'),
-      userMessageCount: codex.stats.userMessages.size + claude.stats.userMessages.size + pi.stats.userMessages.size,
+      userMessageCount: sumUserMessages(items),
       filesScanned: codex.stats.filesScanned + claude.stats.filesScanned + pi.stats.filesScanned,
       sessionsScanned: new Set([...codex.stats.sessions, ...claude.stats.sessions, ...pi.stats.sessions]).size,
     },
@@ -548,33 +533,34 @@ async function scanClaudeActivity(
   options: BuildActivityReportOptions,
 ): Promise<ScanResult> {
   const acc = createAccumulator(targetDates, options.projectAliases);
-  const fileJobs: { filePath: string; projectFields: ProjectFields }[] = [];
-  for (const baseDir of await getClaudeProjectDirs({ configuredProjectsDirs: options.claudeProjectsDirs })) {
-    let projectDirs;
-    try {
-      projectDirs = await readdir(baseDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const entry of projectDirs) {
-      if (!entry.isDirectory()) continue;
-      const projectPath = join(baseDir, entry.name);
-      const jsonlFiles: string[] = [];
-      await walkJsonl(projectPath, jsonlFiles);
-      const fields = resolveClaudeProject(projectPath, acc.projectAliases);
-      for (const filePath of jsonlFiles) fileJobs.push({ filePath, projectFields: fields });
-    }
+  const fileJobs = [];
+  const roots = await getClaudeProjectDirs({ configuredProjectsDirs: options.claudeProjectsDirs });
+  for await (const { filePath, projectDir } of findClaudeSessionFiles(roots)) {
+    const inSubagents = relative(projectDir, dirname(filePath)).split(sep).includes('subagents');
+    fileJobs.push({ filePath, inSubagents, projectFields: resolveClaudeProject(projectDir, acc.projectAliases), order: fileJobs.length });
   }
 
+  // Keep metadata only for UUIDs; attribution must not depend on reader order.
+  const prompts = new Map<string, ClaudePromptCandidate>();
   acc.stats.filesScanned = fileJobs.length;
   await runWithConcurrency(fileJobs, FILE_CONCURRENCY, async job => {
-    await processClaudeFile(job.filePath, job.projectFields, acc);
+    await processClaudeFile(job.filePath, job.projectFields, job.inSubagents, job.order, prompts, acc);
   });
+  for (const candidate of prompts.values()) addClaudePrompt(acc, candidate);
   return finalizeActivity(acc);
 }
 
-async function processClaudeFile(filePath: string, fallbackFields: ProjectFields, acc: ActivityAccumulator): Promise<void> {
+function addClaudePrompt(acc: ActivityAccumulator, candidate: Pick<ClaudePromptCandidate, 'usageDate' | 'projectFields' | 'sessionId'>): void {
+  addActivity(acc, {
+    ...candidate, provider: 'anthropic', product: 'claude-code', kind: 'user_message',
+    name: 'user_message', confidence: 'exact',
+  });
+}
+
+async function processClaudeFile(
+  filePath: string, fallbackFields: ProjectFields, inSubagents: boolean, fileOrder: number,
+  prompts: Map<string, ClaudePromptCandidate>, acc: ActivityAccumulator,
+): Promise<void> {
   let fh;
   try {
     fh = await open(filePath, 'r');
@@ -594,34 +580,39 @@ async function processClaudeFile(filePath: string, fallbackFields: ProjectFields
       if (!line) continue;
       if (Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
 
-      let record: ClaudeRecord;
+      let record: ClaudeActivityRecord | null;
       try {
         record = JSON.parse(line);
       } catch {
         continue;
       }
 
-      const ts = parseTs(record.timestamp);
-      if (!ts) continue;
+      const ts = parseTs(record?.timestamp);
+      if (!record || !ts) continue;
       const usageDate = dateKey(ts);
       if (!acceptsDate(acc, usageDate)) continue;
 
-      const sessionId = record.sessionId ?? fallbackSessionId;
+      const explicitSession = stringValue(record.sessionId);
+      const sessionId = explicitSession ?? fallbackSessionId;
       acc.stats.sessions.add(`claude:${sessionId}`);
       const projectFields = record.cwd ? resolveProjectFields(record.cwd, acc.projectAliases) : fallbackFields;
 
-      if (isClaudeUserMessage(record)) {
-        addUserMessage(acc, {
-          provider: 'anthropic',
-          product: 'claude-code',
-          usageDate,
-          projectFields,
-          sessionId,
-          timestamp: record.timestamp ?? '',
-          content: extractClaudeMessageText(record.message?.content),
-          fallbackKey: `${filePath}:${usageDate}:${sessionId}:user:${record.timestamp ?? ''}`,
-          id: record.uuid,
-        });
+      const prompt = claudeHumanPrompt(record, inSubagents);
+      if (prompt) {
+        const fields = { usageDate, projectFields, sessionId };
+        if (prompt.id) {
+          const key = JSON.stringify([usageDate, explicitSession ?? null, explicitSession ? null : filePath, prompt.id]);
+          const rank = (record.type === 'attachment' ? 8 : 0)
+            + (inSubagents || record.isSidechain === true ? 4 : 0)
+            + (explicitSession === fallbackSessionId ? 0 : 2) + (record.cwd ? 0 : 1);
+          const previous = prompts.get(key);
+          if (!previous || rank < previous.rank || (rank === previous.rank && fileOrder < previous.fileOrder)) {
+            prompts.set(key, { ...fields, rank, fileOrder });
+          }
+        } else {
+          // Neither equal text nor equal timestamps identify a Claude turn.
+          addClaudePrompt(acc, fields);
+        }
       }
 
       const blocks = Array.isArray(record.message?.content) ? record.message.content : [];
@@ -913,11 +904,13 @@ function addActivity(
     kind: ActivityKind;
     name: string;
     confidence: ActivityConfidence;
-    dedupeKey: string;
+    dedupeKey?: string;
   },
 ): void {
-  if (acc.seen.has(input.dedupeKey)) return;
-  acc.seen.add(input.dedupeKey);
+  if (input.dedupeKey !== undefined) {
+    if (acc.seen.has(input.dedupeKey)) return;
+    acc.seen.add(input.dedupeKey);
+  }
   const source = `${input.provider}/${input.product}`;
   const key = [
     input.usageDate,
@@ -1046,17 +1039,6 @@ function getClaudeMetricName(toolName: string, input: Record<string, unknown> | 
   return toolName;
 }
 
-function isClaudeUserMessage(record: ClaudeRecord): boolean {
-  if (record.type !== 'user' || record.message?.role !== 'user') return false;
-  if (record.isMeta) return false;
-  if (record.toolUseResult || record.sourceToolAssistantUUID || record.sourceToolUseID) return false;
-  const content = record.message.content;
-  if (typeof content === 'string') return content.trim().length > 0;
-  if (!Array.isArray(content) || content.length === 0) return false;
-  if (content.some(block => block?.type === 'tool_result')) return false;
-  return content.some(block => block?.type === 'text' && stringValue(block.text));
-}
-
 function hasCodexUserMessageContent(content: CodexContentBlock[] | string | undefined): boolean {
   if (typeof content === 'string') return content.trim().length > 0;
   if (!Array.isArray(content) || content.length === 0) return false;
@@ -1067,17 +1049,6 @@ function extractCodexMessageText(content: CodexContentBlock[] | string | undefin
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return undefined;
   const text = content
-    .map(block => stringValue(block.text))
-    .filter(Boolean)
-    .join('\n');
-  return text || undefined;
-}
-
-function extractClaudeMessageText(content: ClaudeContentBlock[] | string | undefined): string | undefined {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return undefined;
-  const text = content
-    .filter(block => block?.type === 'text')
     .map(block => stringValue(block.text))
     .filter(Boolean)
     .join('\n');
