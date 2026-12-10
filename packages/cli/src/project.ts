@@ -2,7 +2,7 @@ import { open, readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { discoverAntigravityRoots } from './scanners/antigravity.js';
-import { getCodexBaseDir } from './scanners/codex.js';
+import { discoverCodexProjects } from './scanners/codex.js';
 import { resolveKimiCodeHome } from './scanners/kimi.js';
 import { resolveTraeNativeCacheDir } from './scanners/trae.js';
 import { getClaudeProjectDirs } from './scanners/claude-paths.js';
@@ -18,7 +18,7 @@ export interface DiscoveredProject {
 
 /**
  * 扫描所有支持工具的数据目录，发现本机全部项目。
- * 仅读目录结构，不解析日志，速度快。
+ * 仅读目录和项目元数据，不扫描完整 Codex 日志。
  */
 export async function discoverProjects(
   projectAliases?: Record<string, string>,
@@ -37,8 +37,7 @@ export async function discoverProjects(
     // 读取每个项目目录下第一个 jsonl 首行的 cwd 字段来获取真实项目名。
     discoverClaudeProjects().then(names => names.forEach(n => add(n, 'claude'))),
 
-    // Codex: ~/.codex/sessions/YYYY/MM/DD/*.jsonl
-    // 每个 session 首行 session_meta 含 cwd 字段
+    // Codex: 从活动/归档会话（含 zstd）的元数据提取 cwd
     discoverCodexProjects().then(names => names.forEach(n => add(n, 'codex'))),
 
     // Copilot CLI: ~/.copilot/session-state/{sessionId}/events.jsonl
@@ -101,40 +100,6 @@ async function discoverClaudeProjects(): Promise<string[]> {
     }
   }
   return names;
-}
-
-/** 从 Codex session 文件中提取所有不同的项目名 */
-async function discoverCodexProjects(): Promise<string[]> {
-  const sessionsDir = join(getCodexBaseDir(), 'sessions');
-  const files = await walkJsonlFiles(sessionsDir);
-  const projects = new Set<string>();
-
-  for (const filePath of files) {
-    const name = await extractCwdFromSessionMeta(filePath);
-    if (name && name !== 'unknown') projects.add(name);
-  }
-  return [...projects];
-}
-
-/** 读取 Codex session jsonl 首行的 session_meta.payload.cwd */
-async function extractCwdFromSessionMeta(filePath: string): Promise<string | undefined> {
-  let fh;
-  try {
-    fh = await open(filePath, 'r');
-    const buf = Buffer.alloc(4096);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    if (bytesRead === 0) return undefined;
-    const line = buf.subarray(0, bytesRead).toString('utf-8').split('\n')[0];
-    const record = JSON.parse(line);
-    const cwd: string | undefined = record?.payload?.cwd;
-    if (!cwd) return undefined;
-    const parts = cwd.split('/').filter(Boolean);
-    return parts[parts.length - 1] || undefined;
-  } catch {
-    return undefined;
-  } finally {
-    await fh?.close();
-  }
 }
 
 /** 递归查找目录下所有 .jsonl 文件 */

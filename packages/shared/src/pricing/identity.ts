@@ -6,7 +6,7 @@ import {
 import type { PricingCatalog } from './types.js';
 import { catalog as defaultCatalog } from './catalog.js';
 
-export type PricingServiceTier = 'fast' | 'priority' | null;
+export type PricingServiceTier = 'fast' | 'priority' | 'ultrafast' | 'unpriced' | null;
 
 export interface PricingIdentityInput {
   provider: string;
@@ -199,13 +199,21 @@ export function normalizePricingIdentity(
     rules.push(`opencode-free-model:${rawProvider}/${model.model}->opencode/opencode`);
   }
 
+  // Codex-only service tiers do not change generic model or gateway routing.
+  const codexTier = provider === 'openai' && rawProduct === 'codex'
+    ? /^(.*?)-(ultrafast|codex-unpriced-tier)$/.exec(normalizePricingModelKey(input.model))
+    : null;
+  const serviceTier = codexTier ? (codexTier[2] === 'ultrafast' ? 'ultrafast' : 'unpriced') : model.serviceTier;
+  const pricingModel = codexTier ? normalizePricingModel(codexTier[1], catalog).model : model.model;
+  if (codexTier) rules.push(`service-tier:${serviceTier}`);
+
   return {
     raw,
     canonical: {
       provider,
       product,
-      model: model.model,
-      serviceTier: model.serviceTier,
+      model: pricingModel,
+      serviceTier,
     },
     normalization: rules.length > 0 ? rules.join(';') : null,
   };

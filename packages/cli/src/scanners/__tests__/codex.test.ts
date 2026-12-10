@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { PRICING_VERSION } from '@aiusage/shared';
-import { scanCodex } from '../codex.js';
+import { scanCodex, scanCodexDates } from '../codex.js';
+import { calculateBreakdownCost } from '../../report.js';
 
 // Helper to write a JSONL session file
 async function writeSession(dir: string, filename: string, lines: object[]): Promise<void> {
@@ -814,5 +815,142 @@ describe('Integration: real-world duplicate pattern', () => {
     expect(results[0].inputTokens).toBe(2500);       // 1000+1000+500
     expect(results[0].cachedInputTokens).toBe(9500);  // 2000+4000+3500
     expect(results[0].outputTokens).toBe(450);        // 100+200+150
+  });
+});
+
+// Codex protocol.rs TokenUsageRecord / ThreadSettingsAppliedEvent; T3 uses
+// Codex app-server. Internal rollups are intentionally different from each request.
+const ledgerDay = '2026-12-05';
+const ledgerTime = `${ledgerDay}T12:00:00Z`;
+const usage = (input: number, cached: number, output: number, reasoning = 0) => ({
+  input_tokens: input, cached_input_tokens: cached, output_tokens: output,
+  reasoning_output_tokens: reasoning, total_tokens: input + output,
+});
+const ledger = (responseId: string, tokens: ReturnType<typeof usage>, timestamp = ledgerTime, extra = {}) => ({
+  type: 'token_usage_record', timestamp,
+  payload: {
+    thread_id: 'thread', turn_id: 'turn', root_turn_id: 'turn', session_id: 'process-1', response_id: responseId,
+    usage: tokens, turn_token_usage: usage(50_000, 10_000, 5_000), thread_token_usage: usage(500_000, 100_000, 50_000),
+    ...extra,
+  },
+});
+const ledgerMeta = { type: 'session_meta', payload: { id: 'thread', cwd: '/project' } };
+const ledgerContext = { type: 'turn_context', payload: { turn_id: 'turn', model: 'gpt-6.2-sol' } };
+const settings = (tier?: string | null) => ({
+  type: 'event_msg', payload: {
+    type: 'thread_settings_applied', thread_id: 'thread', thread_settings: { service_tier: tier },
+  },
+});
+const snapshot = (total: ReturnType<typeof usage>, last?: ReturnType<typeof usage>) => ({
+  type: 'event_msg', timestamp: ledgerTime, payload: {
+    type: 'token_count', info: { total_token_usage: total, last_token_usage: last },
+  },
+});
+
+describe('Codex 请求 ledger', () => {
+  it('保留旧事件独有用量，只计一次新旧镜像，累计 gap 只补剩余增量', async () => {
+    const old = usage(1_000, 100, 10);
+    const first = usage(8_000, 1_000, 100, 40);
+    const prev = usage(9_000, 1_100, 110, 40);
+    await writeSession(join(tmpDir, 'sessions'), 'mixed.jsonl', [
+      ledgerMeta, ledgerContext, snapshot(old, old),
+      ledger('r1', first), snapshot(prev, first), snapshot(prev, first),
+      // Stale duplicate does not drain pending compaction/incomplete observations.
+      ledger('r2', usage(2_000, 100, 60, 10)), snapshot(prev, first),
+      ledger('r3', usage(3_000, 200, 90, 20)),
+      // Delta also contains a legacy-only increment (500 input, 20 output).
+      snapshot(usage(14_500, 1_400, 280, 70)),
+      snapshot(usage(15_000, 1_400, 300, 70), usage(500, 0, 20)),
+      // Ledger-only completion at EOF isn't lost.
+      ledger('r4', usage(100, 0, 5, 1)),
+    ]);
+    const rows = await scanCodex(ledgerDay, tmpDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      eventCount: 7, inputTokens: 13_700, cachedInputTokens: 1_400,
+      outputTokens: 234, reasoningOutputTokens: 71, sourceOutputTokens: 305,
+      outputTokensIncludesReasoning: false, costSource: 'catalog_estimate',
+    });
+  });
+
+  it('累计量已完全由新事件解释时忽略未更新的 last_token_usage', async () => {
+    const first = usage(1_000, 100, 50);
+    await writeSession(join(tmpDir, 'sessions'), 'spending.jsonl', [
+      ledgerMeta, ledgerContext, snapshot(first, first),
+      ledger('', usage(600, 200, 40)), snapshot(usage(1_600, 300, 90), first),
+    ]);
+    const [row] = await scanCodex(ledgerDay, tmpDir);
+    expect(row).toMatchObject({ eventCount: 2, inputTokens: 1_300, cachedInputTokens: 300, sourceOutputTokens: 90 });
+  });
+
+  it.skipIf(typeof zlib.zstdCompressSync !== 'function')('在进程重试及压缩归档副本去重，不误杀相同 token 的不同响应', async () => {
+    const req = usage(1_000, 100, 100, 20);
+    const lines = [
+      ledgerMeta, ledgerContext, ledger('r1', req), snapshot(req, req),
+      ledger('r1', req, `${ledgerDay}T12:00:01Z`, { session_id: 'resumed-process' }),
+      snapshot(usage(2_000, 200, 200, 40), req),
+      ledger('r2', req, ledgerTime, { session_id: 'resumed-process' }),
+      snapshot(usage(3_000, 300, 300, 60), req),
+      ledger('copied-parent', req, ledgerTime, { thread_id: 'parent' }),
+    ];
+    await writeSession(join(tmpDir, 'sessions'), 'thread.jsonl', lines);
+    await writeZstdSession(join(tmpDir, 'archived_sessions'), 'thread-copy.jsonl.zst', lines);
+    const [row, ...rest] = await scanCodex(ledgerDay, tmpDir);
+    expect(rest).toHaveLength(0);
+    expect(row).toMatchObject({ eventCount: 2, inputTokens: 1_800, cachedInputTokens: 200, sourceOutputTokens: 200 });
+  });
+
+  it('按事件处理同一 turn 切档、请求字段优先、清空档位和未知档位', async () => {
+    const req = usage(100_000, 0, 100_000, 40_000);
+    await writeSession(join(tmpDir, 'sessions'), 'tiers.jsonl', [
+      ledgerMeta, settings('ultrafast'), ledgerContext,
+      ledger('u1', req, ledgerTime, { model: 'gpt-6.2-sol-20261205' }),
+      ledger('u2', req, ledgerTime, { service_tier: 'fast' }),
+      settings('standard'), ledger('s1', req),
+      settings('experimental'), ledger('unknown', req),
+      settings(), ledger('cleared', req),
+      ledger('unsupported-sku', req, ledgerTime, { service_tier: 'priority', model: 'gpt-5.4' }),
+    ]);
+    const rows = await scanCodex(ledgerDay, tmpDir);
+    const byModel = new Map(rows.map(row => [row.model, row]));
+    expect(byModel.get('gpt-6.2-sol-ultrafast')).toMatchObject({
+      rawModel: 'gpt-6.2-sol-20261205', pricingModelKey: 'gpt-6.2-sol-ultrafast',
+      costEvidence: 'per_request', costUSD: 3.6, outputTokens: 60_000,
+      reasoningOutputTokens: 40_000, outputTokensIncludesReasoning: false,
+    });
+    expect(byModel.get('gpt-6.2-sol-fast')).toMatchObject({ costUSD: 2.4, eventCount: 1 });
+    expect(byModel.get('gpt-6.2-sol')).toMatchObject({ costUSD: 2.4, eventCount: 2 });
+    const unpriced = byModel.get('gpt-6.2-sol-codex-unpriced-tier')!;
+    expect(unpriced.costEvidence).toBe('unknown');
+    expect(unpriced.costUSD).toBeUndefined();
+    expect(byModel.get('gpt-5.4-codex-unpriced-tier')).toMatchObject({ costEvidence: 'unknown' });
+    expect(byModel.get('gpt-5.4-codex-unpriced-tier')?.costUSD).toBeUndefined();
+    const warnings = new Set<string>();
+    expect(calculateBreakdownCost(unpriced, warnings, undefined, ledgerDay)).toBe(0);
+    expect([...warnings].join()).toContain('暂无定价');
+  });
+
+  it('逐请求按 Pacific 切价后再聚合，同版本报告不退回按日猜价', async () => {
+    const req = usage(100_000, 0, 100_000, 40_000);
+    await writeSession(join(tmpDir, 'sessions'), 'boundary.jsonl', [
+      ledgerMeta, ledgerContext, settings('ultrafast'),
+      ledger('before', req, '2027-02-28T23:59:59.999-08:00'),
+      ledger('after', req, '2027-03-01T08:00:00.000Z'),
+      ledger('no-offset', req, '2027-03-01T08:01:00.000'),
+    ]);
+    const rows = await scanCodexDates(['2027-02-28', '2027-03-01'], tmpDir);
+    let total = 0;
+    let priced = 0;
+    let unpriced = 0;
+    for (const [day, group] of rows) {
+      for (const row of group) {
+        if (row.costUSD !== undefined) priced += row.eventCount;
+        else unpriced += row.eventCount;
+        total += calculateBreakdownCost(row, new Set(), undefined, day);
+      }
+    }
+    expect(priced).toBe(2);
+    expect(unpriced).toBe(1);
+    expect(total).toBeCloseTo(10.8, 4);
   });
 });
