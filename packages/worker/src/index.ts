@@ -77,8 +77,8 @@ async function handleMutableRequest(request: Request, env: Env, url: URL): Promi
     if (pathname === '/api/v1/enroll' && request.method === 'POST') {
       return handleEnroll(request, env);
     }
-    if (pathname === '/api/v1/ingest/daily' && request.method === 'POST') {
-      return handleIngest(request, env);
+    if (['/api/v1/ingest/daily', '/api/v2/ingest/daily'].includes(pathname) && request.method === 'POST') {
+      return await handleIngest(request, env);
     }
     if (pathname === '/api/v1/memory/ingest' && request.method === 'POST') {
       return handleMemoryIngest(request, env);

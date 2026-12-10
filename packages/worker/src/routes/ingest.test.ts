@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { signDeviceToken } from '../utils/token.js';
 import type { Env } from '../types.js';
-import { canonicalizeIngestBreakdown, handleIngest, replaceActivityMetrics } from './ingest.js';
+import { canonicalizeIngestBreakdown, handleIngest, activityStatements } from './ingest.js';
 
 const secret = 'provider-canonicalization-test-secret';
 
@@ -96,10 +96,10 @@ describe('ingest provider canonicalization', () => {
     expect(JSON.parse(String(breakdownBinds[0]?.[23])).raw_providers).toEqual(['openai-codex']);
     expect(JSON.parse(String(breakdownBinds[0]?.[23])).cost_granularity).toBe('per_request');
     expect(batchSql[0]).toEqual(expect.arrayContaining([
-      expect.stringContaining('DELETE FROM daily_usage_breakdown'),
       expect.stringContaining('INSERT INTO daily_usage_breakdown'),
     ]));
-    expect(batchSql[0]?.some(sql => sql.includes('snapshot_complete = 1'))).toBe(true);
+    expect(batchSql[0].some(sql => sql.includes('DELETE FROM daily_usage_breakdown'))).toBe(false);
+    expect(batchSql[0]?.some(sql => sql.includes('MAX(snapshot_complete, excluded.snapshot_complete)'))).toBe(true);
 
     const repeated = await handleIngest(request, {
       DB,
@@ -163,8 +163,7 @@ describe('ingest provider canonicalization', () => {
     });
     const response = await handleIngest(request.clone() as unknown as Request, { DB, DEVICE_TOKEN_SECRET: secret } as unknown as Env);
     expect(response.status).toBe(200);
-    expect(batchSql[0]?.some(sql => sql.includes('product IN (?)'))).toBe(true);
-    expect(batchSql[0]?.some(sql => sql.includes('DELETE FROM daily_usage_breakdown') && !sql.includes('product IN'))).toBe(false);
+    expect(batchSql[0]?.some(sql => sql.includes('DELETE FROM daily_usage_breakdown'))).toBe(false);
     expect(activitySql.some(sql => sql.includes('daily_activity_breakdown'))).toBe(false);
     expect(batchSql[0]?.some(sql => sql.includes('SUM(event_count)'))).toBe(true);
     expect(snapshotCheckCount).toBe(1);
@@ -193,7 +192,7 @@ describe('Pi activity ingest', () => {
       },
     };
 
-    await replaceActivityMetrics(
+    activityStatements(
       { DB } as unknown as Env,
       'device-test',
       '2026-08-20',

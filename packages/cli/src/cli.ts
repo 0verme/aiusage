@@ -27,6 +27,7 @@ import { runDoctor } from './doctor.js';
 import { getVersion } from './version.js';
 import { discoverProjects } from './project.js';
 import { applyPrivacy, applyProjectPrivacy } from './privacy.js';
+import { randomUUID } from 'node:crypto';
 import { auditModelAliases, type IngestActivityItem, type IngestDay } from '@aiusage/shared';
 import { getPricingStatus, resolvePricingCatalog } from './pricing.js';
 import { syncTraeCnUsage } from './trae-sync.js';
@@ -510,12 +511,19 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
   for (const warning of pricing.info.warnings ?? []) console.warn(`警告: ${warning}`);
   console.log(`扫描 ${targetDates.length} 天 (${targetDates[0]} ~ ${targetDates[targetDates.length - 1]}) ...`);
 
+  // Reserve before reading sources, under B's process lock. Failed scans may leave gaps.
+  const sequence = { writer: config.antigravitySequence?.writer ?? randomUUID(), revision: (config.antigravitySequence?.revision ?? 0) + 1 };
+  if (!Number.isSafeInteger(sequence.revision)) throw new Error('Invalid Antigravity sequence');
+  config.antigravitySequence = sequence;
+  await writeConfig(config);
+  const antigravityEvidence = { sources: [] as string[] };
   const [tokenStage, activityStage, memoryStage] = await Promise.allSettled([
     runSyncStage(zh ? 'Token 扫描' : 'Token scan', () => scanDates(targetDates, {
       projectAliases: config.projectAliases,
       opencodeDbPaths: config.scanner?.opencodeDbPaths,
       pricingCatalog: pricing.catalog,
       progress: true,
+      antigravityEvidence,
     }), zh),
     runSyncStage(zh ? 'Activity 扫描' : 'Activity scan', () =>
       buildActivityReport('all', { dates: targetDates, projectAliases: config.projectAliases }), zh),
@@ -565,6 +573,7 @@ async function runSync(flags: Record<string, string | boolean>, positionals: str
 			breakdowns,
 			activity,
 			snapshotComplete: true,
+      ...(antigravityEvidence.sources.length ? { antigravitySnapshot: { version: 1 as const, ...sequence, sources: antigravityEvidence.sources } } : {}),
 		}));
 
   const memoryPayload = memoryProcess?.cloudPayload;

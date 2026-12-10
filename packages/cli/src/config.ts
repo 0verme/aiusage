@@ -14,6 +14,7 @@ export interface SyncTarget {
 }
 
 export interface AIUsageConfig {
+  antigravitySequence?: { writer: string; revision: number };
   // 旧字段保留用于迁移检测
   apiBaseUrl?: string;
   siteId?: string;

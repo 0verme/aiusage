@@ -30,6 +30,7 @@ export interface ScanResult {
 }
 
 export interface ScanOptions {
+  antigravityEvidence?: { sources: string[] };
   projectAliases?: Record<string, string>;
   opencodeDbPaths?: readonly string[];
   /** Pricing catalog used by scanners that can emit event-level exact costs. */
@@ -106,7 +107,7 @@ export async function scanDates(targetDates: string[], options: ScanOptions = {}
 
   const selected = options.tools ? new Set(options.tools) : undefined;
   const scannerDefinitions: Array<{ name: string; products: string[]; scan: () => Promise<Map<string, IngestBreakdown[]>> }> = [
-    { name: 'antigravity', products: ['antigravity'], scan: () => scanAntigravityDates(uniqueDates, undefined, options.projectAliases) },
+    { name: 'antigravity', products: ['antigravity'], scan: () => scanAntigravityDates(uniqueDates, undefined, options.projectAliases, options.antigravityEvidence) },
     { name: 'claude-code', products: ['claude-code'], scan: () => scanClaudeDates(uniqueDates, undefined, options.projectAliases) },
     {
       name: 'codex',
