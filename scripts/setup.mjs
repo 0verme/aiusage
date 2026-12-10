@@ -210,9 +210,10 @@ async function main() {
     "compatibility_flags": ["nodejs_compat"],
     "assets": {
         "directory": "../dashboard/dist",
+        "binding": "ASSETS",
         "html_handling": "auto-trailing-slash",
-        "not_found_handling": "single-page-application",
-        "run_worker_first": ["/api/*", "/pricing", "/favicon.ico"]
+        "not_found_handling": "none",
+        "run_worker_first": ["/api", "/api/*"]
     },
     "d1_databases": [
         {
