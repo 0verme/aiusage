@@ -1,0 +1,114 @@
+---
+name: Deploy production
+run-name: Deploy production · ${{ inputs.target_sha }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Full green main commit SHA
+        required: true
+        type: string
+      expected_worker:
+        description: Current Worker version UUID (100% traffic)
+        required: true
+        type: string
+      expected_pending:
+        description: Reviewed pending migrations in filename order, comma-separated, or none
+        required: true
+        type: string
+      release_evidence:
+        description: Repository issue comment documenting compatibility, backup and recovery review
+        required: true
+        type: string
+      reviewed:
+        description: I verified the migration plan, old/new Worker compatibility, D1 backup and recovery readiness
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  TARGET_SHA: ${{ inputs.target_sha }}
+  EXPECTED_WORKER: ${{ inputs.expected_worker }}
+  EXPECTED_PENDING: ${{ inputs.expected_pending }}
+  RELEASE_EVIDENCE: ${{ inputs.release_evidence }}
+  REVIEWED: ${{ inputs.reviewed }}
+
+jobs:
+  target:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == '1' && inputs.reviewed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: node scripts/release/gate.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  rollout:
+    needs: target
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: aiusage-production
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Verify approval and recheck queued target
+        run: node scripts/release/gate.mjs production
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL_MODE: ${{ vars.PRODUCTION_APPROVAL_MODE }}
+      - run: pnpm install --frozen-lockfile
+      - name: Build Worker and Dashboard assets with the existing build
+        run: pnpm turbo build --filter @aiusage/worker
+      - name: Install browser smoke tooling before touching production
+        run: |
+          npm install --prefix "$RUNNER_TEMP/release-smoke" --no-save --ignore-scripts playwright@1.58.2
+          "$RUNNER_TEMP/release-smoke/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Verify production plan and target, then apply pending D1 migrations
+        run: node scripts/release/production.mjs migrate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
+      - name: Deploy Worker (shared primitive)
+        uses: 0verme/ci-workflows/.github/actions/cloudflare-worker-deploy@1ed30d9bf1feb93d81c3bea3dcc26d2e4b97f9c8 # v1
+        with:
+          working_directory: packages/worker
+          command: deploy
+          wrangler_version: 4.80.0
+          api_token: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
+          account_id: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
+        env:
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/aiusage-deploy.jsonl
+      - name: Verify deployed version and migration ledger
+        run: node scripts/release/production.mjs verify
+        env:
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/aiusage-deploy.jsonl
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
+      - name: Verify public responses and rendered pages
+        run: node scripts/release/smoke.mjs
+      - name: Point operator to incident instructions on failure
+        if: failure()
+        run: echo 'Rollout failed. Inspect the last successful step and actual production state; do not re-run or auto-rollback. See docs/production-release.md.' >> "$GITHUB_STEP_SUMMARY"

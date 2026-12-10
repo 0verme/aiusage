@@ -1,0 +1,66 @@
+---
+name: Release npm package
+run-name: Release npm · ${{ inputs.package }} ${{ inputs.version }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Full green main commit SHA
+        required: true
+        type: string
+      package:
+        description: Publish exactly one package
+        required: true
+        type: choice
+        options: [pricing, cli]
+      version:
+        description: Exact version already set in the selected package manifest
+        required: true
+        type: string
+      first_publish:
+        description: Allow first public release only after explicitly verifying npm scope ownership
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  TARGET_SHA: ${{ inputs.target_sha }}
+  PACKAGE: ${{ inputs.package }}
+  RELEASE_VERSION: ${{ inputs.version }}
+  FIRST_PUBLISH: ${{ inputs.first_publish }}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    environment: npm-production
+    concurrency:
+      group: aiusage-npm-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: node scripts/release/gate.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: pnpm install --frozen-lockfile
+      - name: Build selected package
+        run: pnpm --filter "./packages/$PACKAGE" build
+      - name: Verify and pack selected version
+        run: node scripts/release/npm.mjs pack
+      - name: Publish verified tarball
+        run: node scripts/release/npm.mjs publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_RELEASE_TOKEN }}

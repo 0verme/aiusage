@@ -1,6 +1,6 @@
 # AIUsage Deployment Guide
 
-This guide covers deploying the AIUsage server and connecting devices. For AI-assisted deployment, see the [skills/](../skills/) directory — each skill is in its own folder with YAML frontmatter.
+This guide covers deploying your own AIUsage server and connecting devices. The `0verme/aiusage` production service uses the [production release runbook](./production-release.md) instead. For AI-assisted deployment, see the [skills/](../skills/) directory — each skill is in its own folder with YAML frontmatter.
 
 ## Overview
 
