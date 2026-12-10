@@ -260,7 +260,7 @@ describe('historical cost recalculation plan', () => {
     });
   });
 
-  it('reprices legacy OpenCode cost without treating it as supplier actual', () => {
+  it('does not borrow a Codex tariff for legacy OpenCode without billing evidence', () => {
     const row = breakdown({
       provider: 'openai',
       product: 'opencode',
@@ -270,7 +270,7 @@ describe('historical cost recalculation plan', () => {
     });
     const plan = buildRecalculationPlan([row], [daily()], {});
 
-    expect(plan.breakdowns[0]).toMatchObject({ estimatedCostUsd: 2.2, costStatus: 'estimated', costSource: 'catalog_estimate', changed: true });
+    expect(plan.breakdowns[0]).toMatchObject({ estimatedCostUsd: 0, costStatus: 'unavailable', costSource: 'unavailable', changed: true });
   });
 
   it('is idempotent after one recalculation pass', () => {

@@ -50,6 +50,7 @@ export function calculateIngestBreakdownCost(breakdown: IngestBreakdown, usageDa
     },
     {
       usageDate,
+      rawModel: breakdown.rawModel,
       requestCount: breakdown.eventCount,
       costEvidence: codexModelTier && !hasPerRequestTierEvidence
         ? 'assumed_standard'

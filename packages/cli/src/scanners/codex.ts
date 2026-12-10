@@ -496,7 +496,7 @@ function buildCodexEvent(
     cacheWriteTokens: cacheWriteInput,
     outputTokens,
     reasoningOutputTokens: reasoning,
-  }, { catalog, costEvidence, usageDate, usageTime: recordedTs?.getTime() });
+  }, { catalog, costEvidence, rawModel, usageDate, usageTime: recordedTs?.getTime() });
   const costUSD = cost.costStatus !== 'unavailable' ? cost.estimatedCostUsd : undefined;
   return {
     usageDate, signature, model: pricingModel, rawModel, projectFields: { ...projectFields },

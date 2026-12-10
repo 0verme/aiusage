@@ -405,9 +405,9 @@ describe('calculateCost: 基本计费', () => {
       pricingVersion: 'opencode-provider',
     });
 
-    expect(result.estimatedCostUsd).toBe(0.003);
-    expect(result.costStatus).toBe('estimated');
-    expect(result.costSource).toBe('catalog_estimate');
+    expect(result.estimatedCostUsd).toBe(0);
+    expect(result.costStatus).toBe('unavailable');
+    expect(result.costSource).toBe('unavailable');
     expect(result.reportedCostUsd).toBe(0.42);
     expect(result.reportedCostSource).toBe('client_estimate');
   });

@@ -57,18 +57,18 @@ function getServiceTierMultiplier(
 ): number {
   if (!tier) return 1;
 
-  if (provider === 'openai') {
+  if (provider === 'openai' && product === 'codex') {
     // Only explicit request/model-tier evidence reaches this function. Codex
     // config defaults are intentionally not translated into historical tiers.
     const multipliers = tier === 'fast' ? OPENAI_FAST_MULTIPLIERS : OPENAI_PRIORITY_MULTIPLIERS;
     return multipliers[resolvedModel] ?? 1;
   }
 
-  if (provider === 'google' && tier === 'priority') {
+  if (provider === 'google' && product === 'gemini-cli' && tier === 'priority') {
     return GOOGLE_PRIORITY_MULTIPLIERS[resolvedModel] ?? 1;
   }
 
-  if (tier === 'fast') {
+  if (provider === 'anthropic' && product === 'claude-code' && tier === 'fast') {
     return ANTHROPIC_FAST_MULTIPLIERS[resolvedModel] ?? 1;
   }
 
@@ -84,21 +84,14 @@ function getServiceTierMultiplier(
  * 而不是默默按旧版本计算（旧版本可能贵 3 倍）。
  */
 function resolveModelInProduct(
-  catalog: PricingCatalog,
   models: Record<string, ModelPricing>,
-  model: string,
+  normalizedModel: string,
+  exactOnly = false,
 ): { resolvedModel: string; pricing: ModelPricing; normalized: boolean } | null {
-  const normalizedModel = normalizePricingModel(model, catalog).model;
-  const aliasResolved = catalog.aliases[normalizedModel];
-  if (aliasResolved && models[aliasResolved]) {
-    // Alias 是 catalog 显式声明的等价名（如 claude-opus-4-7-20260201 → claude-opus-4-7），
-    // 视为 exact 命中；只有前缀回退（fallback）才算 estimated
-    return { resolvedModel: aliasResolved, pricing: models[aliasResolved], normalized: false };
-  }
-
-  if (models[normalizedModel]) {
+  if (Object.hasOwn(models, normalizedModel)) {
     return { resolvedModel: normalizedModel, pricing: models[normalizedModel], normalized: false };
   }
+  if (exactOnly || normalizedModel.includes('/')) return null;
 
   // longest-prefix fallback（同 family / 同档位前缀）
   for (const knownModel of Object.keys(models).sort((a, b) => b.length - a.length)) {
@@ -120,27 +113,40 @@ function resolveModelPricing(
   provider: string,
   product: string,
   model: string,
-): { resolvedModel: string; pricing: ModelPricing; normalized: boolean } | null {
+  exactOnly: boolean,
+  serviceTier: PricingServiceTier,
+): PricingMatch | null {
   const products = catalog.providers[provider];
   if (!products) return null;
+  const direct = products[product] && resolveModelInProduct(products[product].models, model, exactOnly);
+  if (direct) return direct;
 
-  const directModels = products[product]?.models;
-  if (directModels) {
-    const direct = resolveModelInProduct(catalog, directModels, model);
-    if (direct) return direct;
-  }
-
-  // The product identifies the client entry point and may differ from the billing product.
-  const matches = Object.entries(products)
-    .filter(([name]) => name !== product)
-    .map(([, value]) => resolveModelInProduct(catalog, value.models, model))
-    .filter((value): value is NonNullable<typeof value> => value !== null);
-
-  if (matches.length !== 1) return null;
-  // Keep a unique cross-product reference and its evidence, but never label it exact.
-  const match = matches[0];
-  return { ...match, pricing: { ...match.pricing, force_estimated: true } };
+  // Preserve vetted Standard API-equivalent references only. Catalog uniqueness
+  // is not evidence that two products (or their service tiers) share billing.
+  if (serviceTier) return null;
+  const google = provider === 'google' && product === 'antigravity' && model.startsWith('gemini-');
+  const deepseek = provider === 'deepseek' && ['claude-code', 'pi'].includes(product) && model.startsWith('deepseek-');
+  if (!google && !deepseek) return null;
+  const referenceProduct = google ? 'gemini-cli' : 'deepseek-chat';
+  const referenceModel = google ? (AGY_REFERENCE_MODELS.get(model) ?? model) : model;
+  const reference = products[referenceProduct]?.models;
+  const match = reference && resolveModelInProduct(reference, referenceModel, true);
+  if (!match?.pricing.source_url || !match.pricing.checked_at || match.pricing.is_free) return null;
+  return {
+    ...match,
+    pricing: { ...match.pricing, force_estimated: true },
+    pricingReference: { provider, product: referenceProduct, model: referenceModel },
+  };
 }
+
+type PricingMatch = NonNullable<ReturnType<typeof resolveModelInProduct>> & Pick<CostCalcResult, 'pricingReference'>;
+
+// These two exact Antigravity IDs were observed locally. The suffixes select
+// reasoning effort, not a proved tariff; model only the API-equivalent cost.
+const AGY_REFERENCE_MODELS = new Map([
+  ['gemini-4-carbon-medium', 'gemini-4-carbon'],
+  ['gemini-4-neon-high', 'gemini-4-neon'],
+]);
 
 /** 根据模型在定价目录中的唯一归属识别真实厂商。 */
 export function resolveProviderForModel(
@@ -160,7 +166,7 @@ export function resolveProviderForModel(
     // they must not make model ownership ambiguous during inference.
     .filter(([provider]) => provider !== 'custom' && provider !== 'opencode-go')
     .filter(([, products]) => Object.values(products).some(
-      product => resolveModelInProduct(catalog, product.models, normalizedModel) !== null,
+      product => resolveModelInProduct(product.models, normalizedModel) !== null,
     ))
     .map(([provider]) => provider);
 
@@ -201,6 +207,8 @@ export interface CalculateCostOptions {
   usageTime?: number;
   /** Evidence about per-request service tier and aggregation. */
   costEvidence?: import('../types.js').CostEvidence;
+  /** Original scanner model when different from the wire lookup key. */
+  rawModel?: string;
 }
 
 export function calculateCost(
@@ -211,8 +219,10 @@ export function calculateCost(
   options: CalculateCostOptions = {},
 ): CostCalcResult {
   const cat = options.catalog ?? defaultCatalog;
-  const pricingIdentity = normalizePricingIdentity({ provider, product, model }, cat);
-  const { baseModel } = splitPricingServiceTier(pricingIdentity.canonical.model);
+  const pricingIdentity = normalizePricingIdentity({ provider, product, model,
+    ...(options.rawModel !== undefined && options.rawModel !== model && { rawModel: options.rawModel }),
+  }, cat, options.costEvidence);
+  const { model: baseModel } = pricingIdentity.canonical;
   const serviceTier = pricingIdentity.canonical.serviceTier;
   const pricingProvider = pricingIdentity.canonical.provider;
   const pricingProduct = pricingIdentity.canonical.product;
@@ -228,11 +238,12 @@ export function calculateCost(
   const time = options.usageTime !== undefined ? new Date(options.usageTime) : undefined;
   const timedDay = time && Number.isFinite(time.getTime()) ? time.toISOString().slice(0, 10) : undefined;
   const observedDay = options.usageDate ?? timedDay;
-  const historical = cat.providers[pricingProvider]?.[pricingProduct]?.historical_models?.[model];
-  const match = historical && observedDay && observedDay >= historical.effective_from
-    && observedDay <= historical.effective_to
-    ? { resolvedModel: model, pricing: historical, normalized: false }
-    : resolveModelPricing(cat, pricingProvider, pricingProduct, baseModel);
+  const historical = cat.providers[pricingProvider]?.[pricingProduct]?.historical_models?.[baseModel];
+  const exactOnly = pricingIdentity.route.normalizedModel.includes('/') || !!pricingIdentity.route.qualifiers.contextWindow;
+  const match: PricingMatch | null = pricingIdentity.unavailableReason ? null
+    : historical && !serviceTier && observedDay && observedDay >= historical.effective_from && observedDay <= historical.effective_to
+      ? { resolvedModel: baseModel, pricing: historical, normalized: false }
+      : resolveModelPricing(cat, pricingProvider, pricingProduct, baseModel, exactOnly, serviceTier);
   const basePricing = match?.pricing;
   const usageDay = observedDay ?? ((basePricing?.effective_from || basePricing?.price_changes?.length)
     ? new Date().toISOString().slice(0, 10) : undefined);
@@ -245,7 +256,7 @@ export function calculateCost(
     }
   }
 
-  if (totalTokens === 0) {
+  if (totalTokens === 0 && !pricingIdentity.unavailableReason) {
     return {
       estimatedCostUsd: 0,
       costStatus: pricing?.force_estimated ? 'estimated' : 'exact',
@@ -255,13 +266,18 @@ export function calculateCost(
       isFree: pricing?.is_free,
       sourceUrl: pricing?.source_url,
       checkedAt: pricing?.checked_at,
+      pricingReference: resolved?.pricingReference,
     };
   }
 
   const ultrafastMultiplier = serviceTier === 'ultrafast' && resolved && !resolved.normalized
     ? getCodexUltrafastMultiplier(pricing?.codex_ultrafast, options, timedDay)
     : undefined;
+  const legacyTierReference = (pricingProvider === 'openai' && pricingProduct === 'codex')
+    || (pricingProvider === 'google' && pricingProduct === 'gemini-cli')
+    || (pricingProvider === 'anthropic' && pricingProduct === 'claude-code');
   if (!resolved || !pricing || serviceTier === 'unpriced'
+    || ((serviceTier === 'fast' || serviceTier === 'priority') && !legacyTierReference)
     || (serviceTier === 'ultrafast' && ultrafastMultiplier === undefined)) {
     return {
       estimatedCostUsd: 0,
@@ -279,10 +295,8 @@ export function calculateCost(
   if (options.costEvidence === 'assumed_standard' || options.costEvidence === 'unknown') {
     costStatus = 'estimated';
   }
-  if (pricingProvider === 'openai' && (serviceTier === 'fast' || serviceTier === 'priority')
-    && !(serviceTier === 'fast' ? OPENAI_FAST_MULTIPLIERS : OPENAI_PRIORITY_MULTIPLIERS)[resolvedModel]) {
-    costStatus = 'estimated';
-  }
+  const serviceMultiplier = getServiceTierMultiplier(pricingProvider, pricingProduct, resolvedModel, serviceTier);
+  if ((serviceTier === 'fast' || serviceTier === 'priority') && serviceMultiplier === 1) costStatus = 'estimated';
 
   // 阶梯：按总 input（含 cached/cw）命中档位
   let unit: PricingTier;
@@ -331,8 +345,7 @@ export function calculateCost(
   // 折算 currency → USD
   raw = toUsd(raw, pricing.currency, cat);
 
-  const finalCost = raw * (ultrafastMultiplier
-    ?? getServiceTierMultiplier(pricingProvider, pricingProduct, resolvedModel, serviceTier));
+  const finalCost = raw * (ultrafastMultiplier ?? serviceMultiplier);
 
   return {
     estimatedCostUsd: Math.round(finalCost * 10000) / 10000,
@@ -344,6 +357,7 @@ export function calculateCost(
     isFree: pricing.is_free,
     sourceUrl: pricing.source_url,
     checkedAt: pricing.checked_at,
+    pricingReference: resolved.pricingReference,
   };
 }
 

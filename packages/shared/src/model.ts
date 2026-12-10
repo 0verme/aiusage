@@ -6,6 +6,9 @@
  * snapshot、service tier 和不同价格 SKU 的区别。
  */
 
+import { resolveModelRoute, type ModelRoute } from './routing.js';
+export { MODEL_PROVIDER_PREFIXES } from './routing.js';
+
 export interface NormalizedModelKey {
   /** 去掉已知 provider namespace 后的安全规范 key。 */
   model: string;
@@ -47,55 +50,6 @@ type ModelAliasGroupAccumulator = {
   rawModels: Set<string>;
   normalizedModels: Set<string>;
 };
-
-/**
- * 只允许这些明确登记的 namespace 被从模型展示名中拆出。
- * 未登记的 `foo/bar` 会完整保留，避免误删用户自定义模型信息。
- */
-export const MODEL_PROVIDER_PREFIXES = {
-  anthropic: 'anthropic',
-  openai: 'openai',
-  'openai-codex': 'openai',
-  zai: 'zhipu',
-  'zai-org': 'zhipu',
-  zhipu: 'zhipu',
-  zhipuai: 'zhipu',
-  deepseek: 'deepseek',
-  google: 'google',
-  vertex: 'google',
-  'vertex-ai': 'google',
-  xai: 'xai',
-  alibaba: 'alibaba',
-  qwen: 'alibaba',
-  moonshot: 'moonshot',
-  moonshotai: 'moonshot',
-  kimi: 'moonshot',
-  github: 'github',
-  'github-copilot': 'github',
-  copilot: 'github',
-  mistral: 'mistralai',
-  mistralai: 'mistralai',
-  meta: 'meta_llama',
-  'meta-llama': 'meta_llama',
-  cohere: 'cohere',
-  perplexity: 'perplexity',
-  groq: 'groq',
-  minimax: 'minimax',
-  minimaxai: 'minimax',
-  'minimax-ai': 'minimax',
-  azure: 'azure_ai',
-  'azure-ai': 'azure_ai',
-  bedrock: 'aws_bedrock',
-  'aws-bedrock': 'aws_bedrock',
-  openrouter: 'openrouter',
-  together: 'together_ai',
-  'together-ai': 'together_ai',
-  fireworks: 'fireworks_ai',
-  'fireworks-ai': 'fireworks_ai',
-  siliconflow: 'siliconflow',
-  'silicon-flow': 'siliconflow',
-  deepinfra: 'deepinfra',
-} as const satisfies Record<string, string>;
 
 const MODEL_PROVIDER_LABELS: Record<string, string> = {
   anthropic: 'Anthropic',
@@ -145,33 +99,18 @@ export const MODEL_ALIASES = {
   'claude-haiku-4-5-20251001': 'claude-haiku-4.5',
 } as const satisfies Readonly<Record<string, string>>;
 
-/** 安全规范化：只处理空白、大小写、下划线和重复分隔符。 */
 export function normalizeModelKey(rawModel?: string | null): NormalizedModelKey {
-  const input = typeof rawModel === 'string' ? rawModel.trim() : '';
-  if (!input) return { model: 'unknown' };
-
-  const normalized = normalizeSeparators(input.toLowerCase());
-  const slashIndex = normalized.indexOf('/');
-  if (slashIndex > 0) {
-    const prefix = normalized.slice(0, slashIndex);
-    const provider = MODEL_PROVIDER_PREFIXES[prefix as keyof typeof MODEL_PROVIDER_PREFIXES];
-    if (provider) {
-      const model = normalizeSeparators(normalized.slice(slashIndex + 1).replace(/^\/+/, ''));
-      return {
-        model: model || 'unknown',
-        providerPrefix: prefix,
-        provider,
-      };
-    }
-  }
-
-  return { model: normalized };
+  const { model, namespace } = resolveModelRoute(rawModel);
+  return namespace ? { model, providerPrefix: namespace.prefix, provider: namespace.provider } : { model };
 }
 
 /** 将 raw model 映射到 Dashboard 使用的稳定 canonical ID。 */
 export function canonicalizeModel(rawModel?: string | null): string {
-  const normalized = normalizeModelKey(rawModel).model;
-  return resolveModelAlias(normalized);
+  return canonicalizeModelRoute(resolveModelRoute(rawModel));
+}
+
+export function canonicalizeModelRoute(route: ModelRoute): string {
+  return resolveModelAlias(route.model);
 }
 
 /** 返回 raw model 中明确登记的 provider namespace；无则返回 undefined。 */
@@ -323,7 +262,7 @@ function isExplicitAliasFor(model: string, canonicalModel: string): boolean {
   let usedAlias = false;
   while (!seen.has(current)) {
     seen.add(current);
-    const next = MODEL_ALIASES[current as keyof typeof MODEL_ALIASES];
+    const next = explicitAlias(current);
     if (!next) return usedAlias && current === canonicalModel;
     usedAlias = true;
     current = next;
@@ -336,19 +275,15 @@ function resolveModelAlias(model: string): string {
   const seen = new Set<string>();
   while (!seen.has(current)) {
     seen.add(current);
-    const next = MODEL_ALIASES[current as keyof typeof MODEL_ALIASES];
+    const next = explicitAlias(current);
     if (!next) return current;
     current = next;
   }
   return current;
 }
 
-function normalizeSeparators(value: string): string {
-  return value
-    .replace(/_/g, '-')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '');
+function explicitAlias(model: string): string | undefined {
+  return Object.hasOwn(MODEL_ALIASES, model) ? MODEL_ALIASES[model as keyof typeof MODEL_ALIASES] : undefined;
 }
 
 function formatModelSegment(segment: string): string {

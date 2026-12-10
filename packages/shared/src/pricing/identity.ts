@@ -1,8 +1,5 @@
-import {
-  canonicalizeModel,
-  displayModelName,
-  modelProviderHint,
-} from '../model.js';
+import { canonicalizeModelRoute, displayModelName, modelProviderHint } from '../model.js';
+import { parseModelQualifiers, resolveModelRoute, type ModelRoute } from '../routing.js';
 import type { PricingCatalog } from './types.js';
 import { catalog as defaultCatalog } from './catalog.js';
 
@@ -11,24 +8,24 @@ export type PricingServiceTier = 'fast' | 'priority' | 'ultrafast' | 'unpriced' 
 export interface PricingIdentityInput {
   provider: string;
   product: string;
+  /** Wire lookup key; may include a request tier not present in the log's model name. */
   model: string;
+  rawModel?: string;
 }
 
 export interface PricingIdentity {
-  /** 原始上报身份；用于统计、审计与回溯，永不被定价归一化覆盖。 */
   raw: PricingIdentityInput;
-  /** 仅用于 catalog lookup 的规范身份。 */
   canonical: {
     provider: string;
     product: string;
     model: string;
     serviceTier: PricingServiceTier;
   };
-  /** 可读的归一化规则，未发生规则转换时为空。 */
+  route: ModelRoute;
   normalization: string | null;
+  unavailableReason?: 'unverified-route' | 'unverified-selector';
 }
 
-/** 贯穿 raw → pricing → canonical → display 的模型身份快照。 */
 export interface ModelIdentity {
   rawModel: string;
   pricingModelKey: string;
@@ -39,188 +36,161 @@ export interface ModelIdentity {
   provider?: string;
   providerLabel?: string;
   pricingNormalization: string | null;
+  route: ModelRoute;
 }
 
-/**
- * 拆分服务等级后缀。服务等级不是新的模型 SKU，定价时使用基础模型再应用倍率。
- */
-export function splitPricingServiceTier(model: string): {
-  baseModel: string;
-  serviceTier: PricingServiceTier;
-} {
-  if (model.endsWith('-priority')) {
-    return { baseModel: model.slice(0, -'-priority'.length), serviceTier: 'priority' };
-  }
-  if (model.endsWith('-fast')) {
-    return { baseModel: model.slice(0, -'-fast'.length), serviceTier: 'fast' };
-  }
-  return { baseModel: model, serviceTier: null };
+/** Compatibility helper for callers supplying a bare Fast/Priority model key. */
+export function splitPricingServiceTier(model: string): { baseModel: string; serviceTier: PricingServiceTier } {
+  const match = /-(fast|priority)$/i.exec(model);
+  return match ? { baseModel: model.slice(0, match.index), serviceTier: match[1].toLowerCase() as 'fast' | 'priority' }
+    : { baseModel: model, serviceTier: null };
 }
 
-/**
- * 将模型名归一化到 catalog 可查找的形式：
- * - 去掉 Claude Code / 网关附带的上下文窗口标记
- * - 应用显式 alias
- * - 保留未登记的语义后缀，交给 calculateCost 的 estimated fallback 处理
- */
-export function normalizePricingModel(
-  model: string,
-  catalog: PricingCatalog = defaultCatalog,
+function exactAlias(model: string, catalog: PricingCatalog): string | undefined {
+  return Object.hasOwn(catalog.aliases, model) ? catalog.aliases[model] : undefined;
+}
+
+function normalizeKey(
+  key: string, catalog: PricingCatalog, literal: boolean, codex: boolean,
 ): { model: string; serviceTier: PricingServiceTier; normalization: string | null } {
-  // Pricing gets only safe syntax normalization here. In particular, the
-  // canonical MODEL_ALIASES map is intentionally not applied: a date/snapshot
-  // alias may be visually mergeable while still requiring a distinct price.
-  // Keep gateway/provider namespaces intact. Pricing must not inherit display
-  // normalization that removes known prefixes; only an explicit catalog alias
-  // may decide that a namespaced value is equivalent to a billable SKU.
-  const rawModel = normalizePricingModelKey(model);
-  const { baseModel, serviceTier } = splitPricingServiceTier(rawModel);
-  const withoutContextWindow = baseModel.replace(/\[\d+[a-zA-Z]*\]$/, '');
-  const alias = catalog.aliases[withoutContextWindow];
-  const normalizedModel = alias ?? withoutContextWindow;
-  const rules: string[] = [];
-
-  if (rawModel !== model.trim()) {
-    rules.push(`model-syntax:${model.trim()}->${rawModel}`);
-  }
-  if (withoutContextWindow !== baseModel) {
-    rules.push(`model-context:${baseModel}->${withoutContextWindow}`);
-  }
-  if (alias && alias !== withoutContextWindow) {
-    rules.push(`model-alias:${withoutContextWindow}->${alias}`);
-  }
-  if (serviceTier) rules.push(`service-tier:${serviceTier}`);
-
-  return {
-    model: normalizedModel,
-    serviceTier,
-    normalization: rules.length > 0 ? rules.join(',') : null,
-  };
+  const q = parseModelQualifiers(key);
+  const tier = q.serviceSelector;
+  const serviceTier = literal ? null
+    : tier === 'codex-unpriced-tier' || (tier === 'ultrafast' && !codex) ? 'unpriced' : tier ?? null;
+  const base = literal ? key : q.baseModel;
+  const model = exactAlias(base, catalog) ?? base;
+  const rules = [!literal && q.contextWindow && `context-window:${q.contextWindow}`,
+    !literal && q.effort && `effort:${q.effort}`, serviceTier && `service-tier:${serviceTier}`,
+    model !== base && `model-alias:${base}->${model}`].filter(Boolean);
+  return { model, serviceTier, normalization: rules.length ? rules.join(',') : null };
 }
 
-function normalizePricingModelKey(value: string): string {
-  return value.trim().toLowerCase().replaceAll('_', '-').replace(/-+/g, '-');
+export function normalizePricingModel(model: string, catalog: PricingCatalog = defaultCatalog) {
+  const key = resolveModelRoute(model).normalizedModel;
+  return normalizeKey(key, catalog, exactAlias(key, catalog) !== undefined, false);
 }
 
-/** 返回供 catalog lookup 使用的 pricing model key（不含 service tier）。 */
-export function getPricingModelKey(
-  model: string,
-  catalog: PricingCatalog = defaultCatalog,
-): string {
+export function getPricingModelKey(model: string, catalog: PricingCatalog = defaultCatalog): string {
   return normalizePricingModel(model, catalog).model;
 }
 
-/** 解析一次完整模型身份，供 scanner、Pricing 和展示层共享审计信息。 */
-export function resolveModelIdentity(
-  rawModel: string,
-  catalog: PricingCatalog = defaultCatalog,
-): ModelIdentity {
-  const pricing = normalizePricingModel(rawModel, catalog);
+export function resolveModelIdentity(rawModel: string, catalog: PricingCatalog = defaultCatalog): ModelIdentity {
+  const route = resolveModelRoute(rawModel);
+  const pricing = normalizeKey(route.normalizedModel, catalog, exactAlias(route.normalizedModel, catalog) !== undefined, false);
   const providerHint = modelProviderHint(rawModel);
-  const canonicalModel = canonicalizeModel(rawModel);
+  const canonicalModel = canonicalizeModelRoute(route);
   return {
-    rawModel,
-    pricingModelKey: pricing.model,
-    pricingServiceTier: pricing.serviceTier,
-    canonicalModel,
-    displayName: displayModelName(canonicalModel),
-    providerPrefix: providerHint?.prefix,
-    provider: providerHint?.id,
-    providerLabel: providerHint?.label,
-    pricingNormalization: pricing.normalization,
+    rawModel, route, canonicalModel, displayName: displayModelName(canonicalModel),
+    pricingModelKey: pricing.model, pricingServiceTier: pricing.serviceTier,
+    providerPrefix: providerHint?.prefix, provider: providerHint?.id ?? route.vendor,
+    providerLabel: providerHint?.label, pricingNormalization: pricing.normalization,
   };
 }
 
 /**
- * 统一处理 scanner 的 raw provider/product 与 catalog 的 pricing identity。
- *
- * pricing raw identity 仅用于定价审计；统计落库由 provider.ts 单独归一化。
- * 例如 `openai-codex/pi` 的 pricing lookup 使用 `openai/codex`，而不改变
- * `custom` / `opencode-go` 的特殊 pricing provider entry。
+ * Caller product/provider are independent evidence. The route can veto an unsafe
+ * lookup but cannot promote an agent/gateway name into a vendor billing account.
  */
 export function normalizePricingIdentity(
   input: PricingIdentityInput,
   catalog: PricingCatalog = defaultCatalog,
+  costEvidence?: import('../types.js').CostEvidence,
 ): PricingIdentity {
   const raw = { ...input };
   const rawProvider = input.provider.trim().toLowerCase();
   const rawProduct = input.product.trim().toLowerCase();
-  const model = normalizePricingModel(input.model, catalog);
+  const route = resolveModelRoute(input.rawModel ?? input.model);
+  const keyRoute = input.rawModel == null || input.rawModel === input.model ? route : resolveModelRoute(input.model);
   let provider = rawProvider;
   let product = rawProduct;
-  const rules = model.normalization ? [model.normalization] : [];
-
   if (provider === 'openai-codex' || provider === 'openai_codex') {
     provider = 'openai';
-    rules.push(`provider:${rawProvider}->${provider}`);
-    if (product === 'pi' || product === 'codex') {
-      product = 'codex';
-      rules.push(`product:${rawProduct}->${product}`);
-    }
+    if (product === 'pi') product = 'codex';
   } else if (provider === 'xai' && product === 'pi') {
     product = 'grok-build';
-    rules.push(`product:${rawProduct}->${product}`);
   } else if (provider === 'github-copilot') {
     provider = 'github';
-    rules.push(`provider:${rawProvider}->${provider}`);
-    if (product === 'pi') {
-      product = 'copilot-cli';
-      rules.push(`product:${rawProduct}->${product}`);
+    if (product === 'pi') product = 'copilot-cli';
+  }
+
+  let key = keyRoute.normalizedModel;
+  const rules: string[] = [];
+  let unavailableReason: PricingIdentity['unavailableReason'];
+  const supportedWrapper = (value: ModelRoute) => !value.unresolved && value.vendor === 'google'
+    && provider === 'google' && rawProduct === 'antigravity'
+    && (value.route?.prefix === 'agy-cli' || value.route?.prefix === 'antigravity');
+  // Both the original string and client lookup key must pass the route check.
+  // An explicitly catalogued full ID is allowed, never a shortened gateway key.
+  for (const value of route === keyRoute ? [route] : [route, keyRoute]) {
+    if (!value.normalizedModel.includes('/')) continue;
+    if (supportedWrapper(value)) {
+      rules.push(`route:${value.route!.prefix}->antigravity`);
+      if (value === keyRoute) key = value.model;
+      else if (value.model !== keyRoute.model) unavailableReason = 'unverified-route';
+    } else if (value.normalizedModel !== key || !hasLiteralKey(catalog, provider, product, key)) {
+      unavailableReason = 'unverified-route';
+      key = value.normalizedModel;
+      break;
     }
   }
 
-  // CCSwitch and similar Anthropic-compatible endpoints expose DeepSeek under
-  // a gateway-specific product. Keep the gateway provider, but use the
-  // explicitly catalogued DeepSeek pricing product.
-  if (provider === 'custom' && isDeepSeekModel(model.model)) {
-    if (product !== 'deepseek-chat') {
-      product = 'deepseek-chat';
-      rules.push(`product:${rawProduct}->${product}`);
+  // Older Claude scanners dropped dates and context windows before sending the
+  // key. Recover the original when the key matches that specific legacy form.
+  if (!unavailableReason && rawProduct === 'claude-code' && route !== keyRoute && !route.normalizedModel.includes('/')) {
+    const legacy = route.normalizedModel.replace(/\[\d+[a-z]*\]$/, '').replace(/-\d{8}$/, '');
+    if (legacy !== route.normalizedModel && (key === legacy || key === `${legacy}-fast`)) {
+      key = key === legacy ? route.normalizedModel : `${route.normalizedModel}-fast`;
+      rules.push('restored-claude-source-model');
     }
   }
 
-  // OpenCode Go is a subscription gateway. Only its existing DeepSeek shadow
-  // pricing is canonicalized; unknown gateway models must remain unavailable
-  // instead of being silently charged at a vendor API price.
-  if (provider === 'opencode-go' && isDeepSeekModel(model.model) && product !== 'deepseek-chat') {
+  const literal = hasLiteralKey(catalog, provider, product, key);
+  const qualifiers = parseModelQualifiers(key);
+  const sourceQualifiers = route.qualifiers;
+  const pricing = normalizeKey(key, catalog, literal, provider === 'openai' && rawProduct === 'codex');
+  const sameLiteralSource = literal && key === route.normalizedModel;
+  const sourceTier = sourceQualifiers.serviceSelector;
+  const codex = rawProduct === 'codex' && provider === 'openai';
+  const legacyCodexStandard = codex && (sourceTier === 'fast' || sourceTier === 'priority') && !qualifiers.serviceSelector;
+  // E: a recorded request tier is more specific than the model-name hint.
+  const codexRequestTier = codex && costEvidence === 'per_request' && sourceQualifiers.baseModel === qualifiers.baseModel;
+  if (!sameLiteralSource && !unavailableReason && (qualifiers.conflictingSelectors || sourceQualifiers.conflictingSelectors
+      || (!literal && (qualifiers.effort || /[:\[\]]/.test(qualifiers.baseModel) || qualifiers.baseModel.endsWith('-tiered')))
+      || (sourceQualifiers.effort && key !== route.normalizedModel)
+      || (sourceTier && sourceTier !== qualifiers.serviceSelector && !legacyCodexStandard && !codexRequestTier)
+      || (sourceQualifiers.contextWindow && sourceQualifiers.contextWindow !== qualifiers.contextWindow)
+      || (!literal && qualifiers.contextWindow && !hasContextReference(provider, rawProduct, pricing.model, qualifiers.contextWindow)))) {
+    unavailableReason = 'unverified-selector';
+  }
+
+  if ((provider === 'custom' || provider === 'opencode-go') && /^deepseek-/.test(pricing.model)) {
     product = 'deepseek-chat';
-    rules.push(`product:${rawProduct}->${product}`);
   }
-
-  // OpenCode scanner provider values describe the model backend, while the
-  // product identifies OpenCode's own free route. Only these exact IDs are
-  // documented as free; do not generalize this to other OpenCode models.
-  if (rawProduct === 'opencode' && [
-    'deepseek-v4.1-flash-free',
-    'glm-5.3-flash-free',
-  ].includes(model.model)) {
+  if (rawProduct === 'opencode' && ['deepseek-v4.1-flash-free', 'glm-5.3-flash-free'].includes(pricing.model)) {
     provider = 'opencode';
     product = 'opencode';
-    rules.push(`opencode-free-model:${rawProvider}/${model.model}->opencode/opencode`);
   }
-
-  // Codex-only service tiers do not change generic model or gateway routing.
-  const codexTier = provider === 'openai' && rawProduct === 'codex'
-    ? /^(.*?)-(ultrafast|codex-unpriced-tier)$/.exec(normalizePricingModelKey(input.model))
-    : null;
-  const serviceTier = codexTier ? (codexTier[2] === 'ultrafast' ? 'ultrafast' : 'unpriced') : model.serviceTier;
-  const pricingModel = codexTier ? normalizePricingModel(codexTier[1], catalog).model : model.model;
-  if (codexTier) rules.push(`service-tier:${serviceTier}`);
+  if (provider !== rawProvider) rules.push(`provider:${rawProvider}->${provider}`);
+  if (product !== rawProduct) rules.push(`product:${rawProduct}->${product}`);
+  if (pricing.normalization) rules.push(pricing.normalization);
 
   return {
-    raw,
-    canonical: {
-      provider,
-      product,
-      model: pricingModel,
-      serviceTier,
-    },
-    normalization: rules.length > 0 ? rules.join(';') : null,
+    raw, route, unavailableReason,
+    canonical: { provider, product, model: pricing.model, serviceTier: pricing.serviceTier },
+    normalization: rules.length ? rules.join(';') : null,
   };
 }
 
-function isDeepSeekModel(model: string): boolean {
-  return model === 'deepseek-chat'
-    || model === 'deepseek-reasoner'
-    || model.startsWith('deepseek-');
+function hasLiteralKey(catalog: PricingCatalog, provider: string, product: string, key: string): boolean {
+  const models = catalog.providers[provider]?.[product]?.models;
+  const alias = exactAlias(key, catalog);
+  return !!models && (Object.hasOwn(models, key) || (alias !== undefined && Object.hasOwn(models, alias)));
+}
+
+function hasContextReference(provider: string, product: string, model: string, window: string): boolean {
+  // Keep the existing [1m] API-equivalent references. A window is a capacity
+  // attribute, not the request's actual input length or the selected price tier.
+  if (window !== '1m') return false;
+  return (provider === 'anthropic' && product === 'claude-code' && model.startsWith('claude-'))
+    || ((provider === 'deepseek' || provider === 'custom' || provider === 'opencode-go') && /^deepseek-/.test(model));
 }

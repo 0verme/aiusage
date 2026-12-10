@@ -671,11 +671,8 @@ export function calculateBreakdownCost(
   const sameVersionRequestEstimate = breakdown.costSource === 'catalog_estimate'
     && breakdown.costEvidence === 'per_request'
     && !outputIncludesReasoning;
-  if (breakdown.costUSD != null && breakdown.costUSD >= 0
-    && (providerReportedCost
-      || (sameVersionRequestEstimate && sourceCostMatchesCatalog))) {
-    return breakdown.costUSD;
-  }
+  const validReportedCost = breakdown.costUSD != null && Number.isFinite(breakdown.costUSD) && breakdown.costUSD >= 0;
+  if (providerReportedCost && validReportedCost) return breakdown.costUSD!;
 
   const result = calculateCost(
     breakdown.provider,
@@ -692,11 +689,15 @@ export function calculateBreakdownCost(
     },
     {
       requestCount: breakdown.eventCount,
+      rawModel: breakdown.rawModel,
       catalog: pricingCatalog,
       usageDate,
       costEvidence: isCodex && !hasPerRequestEvidence ? 'assumed_standard' : breakdown.costEvidence,
     },
   );
+
+  if (sameVersionRequestEstimate && sourceCostMatchesCatalog && validReportedCost
+    && !result.pricingIdentity?.unavailableReason) return breakdown.costUSD!;
 
   if (result.costStatus === 'unavailable') {
     warnings.add(`${breakdown.provider}/${breakdown.product}/${rawModel} 暂无定价配置，已跳过成本估算。`);
