@@ -9,6 +9,9 @@ import { handleMemoryIngest, handleMemoryOverview } from './routes/memory.js';
 import { corsHeaders, jsonError, withCacheHeaders, withNoStoreHeaders } from './utils/response.js';
 import type { Env } from './types.js';
 
+// Explicit Dashboard routes only: missing assets and unknown paths must stay 404.
+const dashboardRoutes = new Set(['/pricing', '/embed', '/embed/docs', '/memory']);
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -23,7 +26,7 @@ export default {
       return withNoStoreHeaders(await handleMutableRequest(request, env, url));
     }
 
-    if (pathname.startsWith('/api/') && env.RATE_LIMITER) {
+    if (isApiPath(pathname) && env.RATE_LIMITER) {
       try {
         const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
         const { success } = await env.RATE_LIMITER.limit({ key: ip });
@@ -59,11 +62,17 @@ export default {
         return headAware(await handleMemoryOverview(url, env), isHead);
       }
 
-      if (pathname.startsWith('/api/')) {
+      if (isApiPath(pathname)) {
         return headAware(withNoStoreHeaders(jsonError(404, 'NOT_FOUND', 'API route not found')), isHead);
       }
 
-      return maybeCacheAsset(pathname, await env.ASSETS.fetch(request));
+      let assetRequest = request;
+      if (dashboardRoutes.has(pathname.replace(/\/+$/, ''))) {
+        // Rewrite only the asset request. The browser keeps its original route and query.
+        url.pathname = '/';
+        assetRequest = new Request(url, request);
+      }
+      return maybeCacheAsset(pathname, await env.ASSETS.fetch(assetRequest));
     } catch (err) {
       console.error('Unhandled error:', err);
       return withNoStoreHeaders(jsonError(500, 'INTERNAL_ERROR', 'Internal server error'));
@@ -83,7 +92,7 @@ async function handleMutableRequest(request: Request, env: Env, url: URL): Promi
     if (pathname === '/api/v1/memory/ingest' && request.method === 'POST') {
       return handleMemoryIngest(request, env);
     }
-    if (pathname.startsWith('/api/')) {
+    if (isApiPath(pathname)) {
       return jsonError(404, 'NOT_FOUND', 'API route not found');
     }
     return env.ASSETS.fetch(request);
@@ -91,6 +100,10 @@ async function handleMutableRequest(request: Request, env: Env, url: URL): Promi
     console.error('Unhandled error:', err);
     return jsonError(500, 'INTERNAL_ERROR', 'Internal server error');
   }
+}
+
+function isApiPath(pathname: string): boolean {
+  return pathname === '/api' || pathname.startsWith('/api/');
 }
 
 function headAware(response: Response, isHead: boolean): Response {
