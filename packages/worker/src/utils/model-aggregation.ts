@@ -37,14 +37,20 @@ export function parseRawModelValues(
 	rawModels: string | readonly string[] | null | undefined,
 	fallback: string | null | undefined,
 ): string[] {
-	const values: readonly string[] = typeof rawModels === "string"
-		? rawModels.split(",")
-		: (rawModels ?? []);
-	const parsed = values
-		.map((value) => value.trim())
-		.filter(Boolean);
+	const values = typeof rawModels === "string" ? decodeRawModelLists(rawModels) : rawModels ?? [];
+	const parsed = values.filter((value) => value.trim());
 	if (parsed.length === 0 && fallback) parsed.push(fallback);
 	return [...new Set(parsed)].sort((left, right) => left.localeCompare(right));
+}
+
+function decodeRawModelLists(value: string): string[] {
+	if (!value.startsWith("[")) return value.split(",").map((part) => part.trim());
+	try {
+		const lists: unknown = JSON.parse(value);
+		return Array.isArray(lists) ? lists.flat().filter((model): model is string => typeof model === "string") : [];
+	} catch {
+		return [value];
+	}
 }
 
 /**

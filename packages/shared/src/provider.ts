@@ -6,7 +6,8 @@
  * pricing/identity.ts 单独处理，以保留 custom / opencode-go 等历史定价入口。
  */
 
-import { normalizeModelKey } from './model.js';
+import { MODEL_PROVIDER_RULES, modelVendorHint, resolveModelRoute } from './routing.js';
+export { MODEL_PROVIDER_RULES } from './routing.js';
 
 export interface ProviderCanonicalizationInput {
   provider?: string | null;
@@ -39,40 +40,14 @@ export const PROVIDER_ALIASES = {
 } as const;
 
 /**
- * 模型名前缀到真实模型厂商的唯一映射。
- * JS 推断与 Worker 历史 SQL 聚合共用这份规则，避免各层维护不同表。
- */
-export const MODEL_PROVIDER_RULES = [
-  { provider: 'anthropic', prefixes: ['claude', 'opus', 'sonnet', 'haiku'] },
-  { provider: 'openai', prefixes: ['gpt', 'chatgpt', 'codex', 'o1', 'o3', 'o4'] },
-  { provider: 'google', prefixes: ['gemini'] },
-  { provider: 'alibaba', prefixes: ['qwen'] },
-  { provider: 'deepseek', prefixes: ['deepseek'] },
-  { provider: 'zhipu', prefixes: ['glm', 'codegeex'] },
-  { provider: 'moonshot', prefixes: ['kimi', 'moonshot'] },
-  { provider: 'xai', prefixes: ['grok'] },
-] as const;
-
-/**
  * 根据模型名推断真实模型厂商；无法识别时返回 fallback。
  * 支持 service tier、context window 和 provider/model 形式的模型名。
  */
 export function inferProviderFromModel(model: string | null | undefined, fallback: string): string {
-  let value = normalizeModelKey(model).model;
-  // Provider inference may inspect an unknown gateway namespace, while the
-  // canonical model identity intentionally keeps that namespace intact.
-  const slashIndex = value.lastIndexOf('/');
-  if (slashIndex >= 0) value = value.slice(slashIndex + 1);
-  value = value
-    .replace(/\[\d+[a-zA-Z]*\]$/, '')
-    .replace(/-(?:fast|priority)$/, '');
-
-  for (const rule of MODEL_PROVIDER_RULES) {
-    if (rule.prefixes.some(prefix => modelStartsWith(value, prefix))) {
-      return rule.provider;
-    }
-  }
-  return fallback;
+  const route = resolveModelRoute(model);
+  // Historical statistics may infer a family from an opaque namespace's tail.
+  // Do not use this heuristic as endpoint or billing evidence.
+  return route.vendor ?? modelVendorHint(route.model.split('/').at(-1)!) ?? fallback;
 }
 
 /**
@@ -110,14 +85,6 @@ export function canonicalizeProvider({
 
   const inferred = inferProviderFromModel(model, '');
   return inferred || normalized;
-}
-
-function modelStartsWith(value: string, prefix: string): boolean {
-  if (value === prefix) return true;
-  const next = value[prefix.length];
-  if (!value.startsWith(prefix) || next === undefined) return false;
-  if (prefix === 'qwen' && /\d/.test(next)) return true;
-  return '-._/:'.includes(next);
 }
 
 function sqlString(value: string): string {

@@ -49,6 +49,14 @@ const RAW_MODEL_SQL = `COALESCE(
   END,
   b.model
 )`;
+// Keep raw-model arrays without joining json_each to the money/token rows.
+const RAW_MODELS_SQL = `json_group_array(DISTINCT json(COALESCE(
+  CASE WHEN json_valid(b.extra_metrics_json) THEN
+    CASE WHEN json_type(b.extra_metrics_json, '$.raw_models') = 'array'
+      THEN json_extract(b.extra_metrics_json, '$.raw_models') END
+  END,
+  json_array(${RAW_MODEL_SQL})
+))) AS raw_models`;
 const ACTIVITY_PROVIDER_SQL = canonicalProviderSqlExpression("a.provider");
 
 type FilterKey =
@@ -98,7 +106,7 @@ export function buildModelAggregationQuery(
 	return `
       SELECT
         ${modelExpression} AS value,
-        ${mergeModelAliases ? `GROUP_CONCAT(DISTINCT ${RAW_MODEL_SQL}) AS raw_models,` : ""}
+        ${mergeModelAliases ? `${RAW_MODELS_SQL},` : ""}
         COUNT(*) AS total_rows,
         SUM(CASE WHEN ${PRICED_ROW_SQL} THEN 1 ELSE 0 END) AS priced_rows,
         SUM(CASE WHEN ${PRICED_ROW_SQL} THEN b.estimated_cost_usd ELSE 0 END) AS known_usd,
@@ -121,7 +129,7 @@ export function buildSankeyQuery(
 	return `
       SELECT
         ${modelSelect},
-        GROUP_CONCAT(DISTINCT ${RAW_MODEL_SQL}) AS raw_models,
+        ${RAW_MODELS_SQL},
         ${PROJECT_DISPLAY_SQL} AS project,
         COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) AS total_tokens
       FROM daily_usage_breakdown b
@@ -725,7 +733,7 @@ async function loadFacetOptions(
 					: `b.${column}`;
 	const modelSelect = column === "provider" ? "b.model AS model," : "";
 	const rawModelSelect = isModelColumn && mergeModelAliases
-		? `GROUP_CONCAT(DISTINCT ${RAW_MODEL_SQL}) AS raw_models,`
+		? `${RAW_MODELS_SQL},`
 		: "";
 	const groupExpr =
 		column === "provider" ? `${columnExpr}, b.model` : columnExpr;
@@ -1238,7 +1246,7 @@ export async function buildSankey(
 				label: mergeModelAliases ? displayModelName(model) : model,
 				layer: 0,
 				totalTokens,
-				...modelMetadata(rawModels.join(","), model, mergeModelAliases),
+				...modelMetadata(rawModels, model, mergeModelAliases),
 			};
 		}),
 		...sortedNodeEntries(

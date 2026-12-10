@@ -119,6 +119,8 @@ export interface CostCalcResult {
   pricingIdentity?: import('./identity.js').PricingIdentity;
   /** 实际命中的模型 key（经过 alias / prefix fallback 后） */
   resolvedModel?: string;
+  /** Product supplying a reference tariff, not the actual calling product. */
+  pricingReference?: { provider: string; product: string; model: string };
   /** 阶梯模型命中的档位索引 */
   matchedTierIndex?: number;
   /** True only when the selected catalog entry explicitly represents free usage. */

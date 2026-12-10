@@ -79,7 +79,7 @@ describe('JSONL scanning', () => {
     const breakdowns = result.get('2026-01-15')!;
     expect(breakdowns).toHaveLength(1);
     const b = breakdowns[0];
-    expect(b.model).toBe('claude-opus-4-5');
+    expect(b.model).toBe('claude-opus-4-5-20251101');
     expect(b.inputTokens).toBe(1000);
     expect(b.outputTokens).toBe(200);
     expect(b.cachedInputTokens).toBe(5000);
@@ -128,7 +128,7 @@ describe('JSONL scanning', () => {
     expect(breakdowns[0]).toMatchObject({
       eventCount: 1, sessionCount: 1, inputTokens: 100, outputTokens: 25,
       cachedInputTokens: 500, cacheWriteTokens: 40, costUSD: 0.02, costSource: 'client_estimate',
-      project: parent, rawModel: 'claude-sonnet-4-5-20250929', pricingModelKey: 'claude-sonnet-4-5',
+      project: parent, rawModel: 'claude-sonnet-4-5-20250929', pricingModelKey: 'claude-sonnet-4-5-20250929',
     });
   });
 
@@ -270,7 +270,7 @@ describe('JSONL scanning', () => {
     expect(b.provider).toBe('model_api');
   });
 
-  it('DeepSeek 模型经 Claude Code 记录时识别为 deepseek 供应商，带上下文窗口后缀的模型名被归一化', async () => {
+  it('识别 Claude Code 记录中的 DeepSeek，保留上下文窗口证据', async () => {
     const projectDir = join(tmpDir, 'projects', '-Users-test-project');
     await writeJsonl(projectDir, 'session.jsonl', [
       claudeRecord({
@@ -293,14 +293,26 @@ describe('JSONL scanning', () => {
     const breakdowns = (await scanClaudeDates(['2026-01-15'], join(tmpDir, 'projects'))).get('2026-01-15')!;
     const byModel = new Map(breakdowns.map(b => [b.model, b]));
     expect(byModel.get('deepseek-v4-pro')?.provider).toBe('deepseek');
-    // [1M] 后缀应被剥离，确保 worker 定价能精确命中 deepseek 目录
-    expect(byModel.get('deepseek-v4-flash')?.provider).toBe('deepseek');
-    expect(byModel.has('deepseek-v4-flash[1M]')).toBe(false);
+    expect(byModel.get('deepseek-v4-flash[1M]')?.provider).toBe('deepseek');
+    expect(byModel.has('deepseek-v4-flash')).toBe(false);
   });
 
   it('returns empty array for a date with no JSONL data and no stats-cache', async () => {
     const result = await scanClaudeDates(['2025-11-01'], join(tmpDir, 'projects'));
     expect(result.get('2025-11-01')).toEqual([]);
+  });
+
+  it('不让包装或模型厂商覆盖已配置端点，保留原始路由和 Fast 证据', async () => {
+    await writeFile(join(tmpDir, 'settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://localhost:3000' },
+    }));
+    const raw = 'group/auto-claude-opus-4-8[1M]:high';
+    await writeJsonl(join(tmpDir, 'projects', 'gateway'), 'session.jsonl', [{
+      timestamp: '2026-01-15T10:00:00Z',
+      message: { id: 'gateway-msg', model: raw, usage: { input_tokens: 100, output_tokens: 20, speed: 'fast' } },
+    }]);
+    const [row] = (await scanClaudeDates(['2026-01-15'], join(tmpDir, 'projects'))).get('2026-01-15')!;
+    expect(row).toMatchObject({ provider: 'custom', product: 'claude-code', rawModel: raw, pricingModelKey: `${raw}-fast` });
   });
 
   it('第三方端点优先于兼容的 Anthropic 模型名称', async () => {

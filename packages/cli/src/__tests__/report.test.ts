@@ -386,8 +386,8 @@ describe('calculateBreakdownCost', () => {
       pricingVersion: 'opencode-provider',
     }, warnings);
 
-    expect(cost).toBe(0.0006);
-    expect([...warnings]).toEqual(['gpt-5.6 已按 gpt-5.6-sol 的公开单价估算。']);
+    expect(cost).toBe(0);
+    expect([...warnings]).toEqual(['openai/opencode/gpt-5.6 暂无定价配置，已跳过成本估算。']);
   });
 
   it('trusts Trae international vendor cost across catalog versions', async () => {

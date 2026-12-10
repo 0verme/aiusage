@@ -2,7 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { readdirSync, readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { handleOverview } from './overview.js';
-import type { OverviewResponse } from '@aiusage/shared';
+import { calculateIngestBreakdownCost } from '../utils/pricing.js';
+import type { IngestBreakdown, OverviewResponse } from '@aiusage/shared';
 import type { Env } from '../types.js';
 
 it('reconciles a filtered receipt against SQLite and picks up a late device on the next request', async () => {
@@ -24,7 +25,7 @@ it('reconciles a filtered receipt against SQLite and picks up a late device on t
     async function query(params: string) {
       const response = await handleOverview(new URL('https://example.org/?' + params), env);
       expect(response.status).toBe(200);
-      expect(response.headers.get('Cache-Control')).toBe('no-store');
+      if (!params.includes('range=all')) expect(response.headers.get('Cache-Control')).toBe('no-store');
       return await response.json() as OverviewResponse;
     }
     const scope = 'deviceId=a,b&product=codex,pi&project=p,q&model=deepseek-v4-flash,gpt-5';
@@ -64,5 +65,30 @@ it('reconciles a filtered receipt against SQLite and picks up a late device on t
     });
     expect(late.costCoverage).toMatchObject({ coveredTokens: 18, unpricedTokens: 20, legacyUnknownTokens: 20 });
     expect((await query(custom)).modelCostShare).toEqual(late.modelCostShare);
+
+    const model = 'claude-opus-4-8';
+    const routed = 'group/auto-claude-opus-4-8';
+    for (const [product, rawModel] of [['claude-code', model], ['cursor', routed], ['antigravity', model]]) {
+      const breakdown: IngestBreakdown = {
+        provider: 'anthropic', product, channel: 'cli', model: rawModel, project: 'p',
+        inputTokens: 4, cachedInputTokens: 8, cacheWriteTokens: 0, outputTokens: 6, reasoningOutputTokens: 2, eventCount: 1,
+      };
+      const cost = calculateIngestBreakdownCost(breakdown, '2026-01-01');
+      insert.run('a', product, rawModel, cost.estimatedCostUsd, cost.costSource, cost.costStatus);
+    }
+    db.prepare('UPDATE daily_usage_breakdown SET extra_metrics_json=? WHERE model=?').run(
+      JSON.stringify({ raw_model: routed, raw_models: [routed, ' original, with comma '] }), routed,
+    );
+    const overview = await query('range=all');
+    const receipt = await query('range=custom&startDate=2026-01-01&endDate=2026-01-01&model=claude-opus-4.8');
+    const item = receipt.modelCostShare[0];
+    expect(receipt.modelCostShare).toHaveLength(1);
+    expect(item).toEqual(overview.modelCostShare.find(row => row.value === 'claude-opus-4.8'));
+    expect(item).toMatchObject({
+      totalTokens: 60, estimatedCostUsd: 0.0002,
+      pricing: { knownUsd: 0.0002, unverifiedUsd: 0, pricedRows: 1, totalRows: 3 },
+      rawModels: expect.arrayContaining([model, routed, ' original, with comma ']),
+    });
+    expect(receipt.totalCostUsd).toBe(item.estimatedCostUsd);
   } finally { db.close(); }
 });

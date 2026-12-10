@@ -217,11 +217,12 @@ export async function handleIngest(
 			const cacheWrite1hTokens = b.cacheWrite1hTokens ?? 0;
 			// 优先采用 scanner 侧按 event 精确累计的 costUSD（GPT-5.6 长上下文档）
 			const legacyModel = b.model?.trim() || "unknown";
-			const rawModel = b.rawModel?.trim() || legacyModel;
+			const rawModel = b.rawModel?.trim() ? b.rawModel : b.model?.trim() ? b.model : legacyModel;
 			const pricingModelKey = b.pricingModelKey?.trim() || legacyModel;
 			const cost = calculateIngestBreakdownCost({
 				...b,
 				model: pricingModelKey,
+				rawModel,
 				pricingModelKey,
 			}, day.usageDate);
 			const canonicalBreakdown = canonicalizeIngestBreakdown({

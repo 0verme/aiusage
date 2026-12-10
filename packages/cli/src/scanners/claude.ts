@@ -2,8 +2,8 @@ import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { IngestBreakdown } from '@aiusage/shared';
-import { inferProviderFromModel, normalizeModelName, runWithConcurrency, type ProjectFields } from './utils.js';
+import { resolveModelRoute, type IngestBreakdown, type ModelRoute } from '@aiusage/shared';
+import { runWithConcurrency, type ProjectFields } from './utils.js';
 import { findClaudeSessionFiles, getClaudeProjectDirs, type ClaudeSessionFile } from './claude-paths.js';
 import { claudeUsageGroup, resolveClaudeUsage, sessionKey, type ClaudeUsageRecord, type ClaudeUsageSnapshot } from './claude-usage.js';
 
@@ -130,7 +130,7 @@ export async function scanClaudeDates(
         breakdown: {
           provider, product: 'claude-code', channel: 'cli', model,
           // Keep model identity and client cost provenance separate from the pricing key.
-          ...(rawModel !== model ? { rawModel, pricingModelKey: model } : {}),
+          rawModel, pricingModelKey: model,
           ...fields,
           eventCount: 0, inputTokens: 0, cachedInputTokens: 0,
           cacheWriteTokens: 0, cacheWrite5mTokens: 0, cacheWrite1hTokens: 0,
@@ -188,9 +188,12 @@ async function processJsonlFile(
       if (rawModel === '<synthetic>') continue;
 
       const usage = message.usage;
-      let model = normalizeModelName(rawModel);
-      if (usage.speed === 'fast') model = `${model}-fast`;
-      const provider = resolveClaudeProvider(record, rawModel, profile.provider);
+      const route = resolveModelRoute(rawModel);
+      // Decorate the wire key with request-level Fast without discarding any
+      // snapshot, namespace or capacity selector already present in the log.
+      const key = rawModel.trim() || 'unknown';
+      const model = usage.speed === 'fast' && route.qualifiers.serviceSelector !== 'fast' ? `${key}-fast` : key;
+      const provider = resolveClaudeProvider(record, route, profile.provider);
       const isSidechain = inSubagents || record.isSidechain === true;
       const cwd = nonEmptyString(record.cwd);
       const sessionId = nonEmptyString(record.sessionId);
@@ -232,7 +235,7 @@ function clampToken(value: number | undefined): number {
   return Math.max(Number.isFinite(value) ? value! : 0, 0);
 }
 
-function resolveClaudeProvider(record: ClaudeRecord, model: string, fallbackProvider: string): string {
+function resolveClaudeProvider(record: ClaudeRecord, route: ModelRoute, fallbackProvider: string): string {
   const explicit = nonEmptyString(
     record.message?.providerId
     ?? record.message?.provider_id
@@ -241,13 +244,14 @@ function resolveClaudeProvider(record: ClaudeRecord, model: string, fallbackProv
     ?? record.provider_id
     ?? record.provider,
   )?.trim().toLowerCase();
-  const prefix = model.trim().toLowerCase().match(/^([a-z0-9_-]+)\//)?.[1];
-  const inferred = prefix ?? inferProviderFromModel(model, 'unknown');
   if (explicit && explicit !== 'anthropic') return explicit;
-  // 一些兼容层会固定写 anthropic，但模型名已明确指向其他供应商。
-  if (inferred !== 'unknown' && inferred !== 'anthropic') return inferred;
+  // Configured endpoints outrank a family hint. Some compatibility endpoints
+  // hardcode `anthropic` in the transcript even when billing elsewhere.
   if (fallbackProvider !== 'anthropic' && fallbackProvider !== 'unknown') return fallbackProvider;
-  return fallbackProvider ?? explicit ?? 'anthropic';
+  if (route.route) return route.route.prefix;
+  if (route.namespace) return route.namespace.prefix;
+  if (route.sourcePrefix) return route.sourcePrefix.toLowerCase();
+  return route.vendor ?? fallbackProvider;
 }
 
 function parseTimestamp(value?: string): Date | null {
