@@ -848,6 +848,20 @@ const snapshot = (total: ReturnType<typeof usage>, last?: ReturnType<typeof usag
 });
 
 describe('Codex 请求 ledger', () => {
+  it.each(['fast', 'priority'])('GPT-6.3 Astra %s 的缓存读写和推理费用计入本地报告', async tier => {
+    const day = '2026-12-12';
+    const req = { ...usage(100_000, 60_000, 10_000, 2_000), cache_write_input_tokens: 30_000 };
+    await writeSession(join(tmpDir, 'sessions'), 'astra.jsonl', [
+      ledgerMeta, ledgerContext,
+      ledger('r1', req, `${day}T12:00:00Z`, { model: 'gpt-6.3-astra', service_tier: tier }),
+    ]);
+    const [row] = await scanCodex(day, tmpDir);
+    expect(row).toMatchObject({
+      model: `gpt-6.3-astra-${tier}`, costEvidence: 'per_request', pricingVersion: PRICING_VERSION, costUSD: 1.608,
+    });
+    expect(calculateBreakdownCost(row, new Set(), undefined, day)).toBe(1.608);
+  });
+
   it('保留旧事件独有用量，只计一次新旧镜像，累计 gap 只补剩余增量', async () => {
     const old = usage(1_000, 100, 10);
     const first = usage(8_000, 1_000, 100, 40);

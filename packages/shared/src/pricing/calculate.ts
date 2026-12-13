@@ -31,6 +31,7 @@ const GOOGLE_PRIORITY_MULTIPLIERS: Record<string, number> = {
 
 const OPENAI_FAST_MULTIPLIERS: Record<string, number> = {
   'gpt-6-astra': 2,
+  'gpt-6.3-astra': 2,
   'gpt-6.2-astra': 2,
   'gpt-6.2-sol': 2,
   'gpt-6.1-sol': 2,
@@ -41,6 +42,7 @@ const OPENAI_FAST_MULTIPLIERS: Record<string, number> = {
 
 const OPENAI_PRIORITY_MULTIPLIERS: Record<string, number> = {
   'gpt-6-astra': 2,
+  'gpt-6.3-astra': 2,
   'gpt-6.2-astra': 2,
   'gpt-6.2-sol': 2,
   'gpt-6.1-sol': 2,

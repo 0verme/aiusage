@@ -435,6 +435,34 @@ describe('Fast 模式白名单', () => {
   });
 });
 
+describe('Codex GPT-6.3 Astra 定价', () => {
+  const tokens = {
+    inputTokens: 100_000, cachedInputTokens: 100_000, cacheWriteTokens: 72_000,
+    outputTokens: 90_000, reasoningOutputTokens: 10_000,
+  };
+
+  it.each([
+    ['gpt-6.3-astra', 72_000, 0, 5.56],
+    ['gpt-6.3-astra', 72_001, 1, 9.12],
+    ['gpt-6.3-astra-fast', 72_000, 0, 11.12],
+    ['gpt-6.3-astra-priority', 72_001, 1, 18.24],
+  ] as const)('%s 按含缓存读写的总输入选档（写入 %i）', (model, cacheWriteTokens, tier, cost) => {
+    const result = calculateCost('openai', 'codex', model, { ...tokens, cacheWriteTokens }, { usageDate: '2026-12-11' });
+    expect(result).toMatchObject({
+      resolvedModel: 'gpt-6.3-astra', costStatus: 'exact', matchedTierIndex: tier, estimatedCostUsd: cost,
+    });
+  });
+
+  it.each([
+    ['gpt-6.3-astra', '2026-12-10'],
+    ['gpt-6.3-astra-codex-unpriced-tier', '2026-12-12'],
+    ['gpt-6.3-astra-ultrafast', '2026-12-12'],
+    ['gpt-6.3-astra-healthcare', '2026-12-12'],
+  ])('%s 在 %s 无适用价格时不套用标准价', (model, usageDate) => {
+    expect(calculateCost('openai', 'codex', model, tokens, { usageDate }).costStatus).toBe('unavailable');
+  });
+});
+
 describe('Codex GPT-6.2 Ultrafast 历史定价', () => {
   const tokens = {
     inputTokens: 200_000, cachedInputTokens: 70_000, cacheWriteTokens: 2_001,

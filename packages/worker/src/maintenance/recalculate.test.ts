@@ -70,6 +70,25 @@ function daily(overrides: Partial<DatabaseDailyRow> = {}): DatabaseDailyRow {
 }
 
 describe('historical cost recalculation plan', () => {
+  it.each([
+    ['gpt-6.3-astra', 'assumed_standard', 'estimated', 0.804],
+    ['gpt-6.3-astra-priority', 'per_request', 'exact', 1.608],
+  ] as const)('reprices previously unavailable %s usage in the breakdown and daily total', (model, evidence, status, cost) => {
+    const facts = {
+      usage_date: '2026-12-12', input_tokens: 10_000, cached_input_tokens: 60_000,
+      cache_write_tokens: 30_000, output_tokens: 10_000, cost_source: 'unavailable' as const,
+    };
+    const row = breakdown({
+      ...facts, provider: 'openai', product: 'codex', model,
+      extra_metrics_json: JSON.stringify({ cost_evidence: evidence, cost_granularity: 'per_request' }),
+    });
+    const plan = buildRecalculationPlan([row], [daily(facts)]);
+    expect(plan.breakdowns[0]).toMatchObject({
+      estimatedCostUsd: cost, costStatus: status, costSource: 'catalog_estimate', changed: true,
+    });
+    expect(plan.daily[0]).toMatchObject({ estimatedCostUsd: cost, costStatus: status, changed: true });
+  });
+
   it('builds a read-only legacy-schema preview with explicit unknown provenance defaults', () => {
     const query = buildCompatibleSelect(
       'daily_usage_breakdown',
