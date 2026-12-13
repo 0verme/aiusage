@@ -112,7 +112,11 @@ tiers: [
 
 ### OpenAI Codex 的长上下文与 cache write
 
-GPT-6 Astra / Sol / Luna、GPT-6.1 Sol / Terra 与 GPT-5.6 系列单次 prompt input **> 272K** 时，整次请求按该 SKU 的长上下文档计费。长档倍率因模型而异，以目录条目和官方价格页为准。
+GPT-6.3 Astra、GPT-6.2 Astra / Sol、GPT-6.1 Sol / Terra、GPT-6 Astra / Sol / Luna 与 GPT-5.6 系列单次 prompt input **> 272K** 时，整次请求按该 SKU 的长上下文档计费。长档倍率因模型而异，以目录条目和官方价格页为准。
+
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 从 [2026-12-11 发布日](https://developers.openai.com/api/docs/changelog#dec-11) 起计价。Codex 日志未记录缓存保留时长时按 30 分钟写入价估算。[Fast 和 Priority](https://developers.openai.com/api/docs/guides/fast-mode) 均按同一上下文档标准价的 2 倍计算。该模型不支持 Ultrafast。
+
+若旧版 CLI 将记录标为 `gpt-6.3-astra-codex-unpriced-tier`，服务端无法仅凭该标记还原请求档位。更新 Worker 和 CLI 后，需在保留原始 Codex 日志的设备上重新扫描并同步受影响的日期。
 
 新版 Codex JSONL 的 `payload.info.{last,total}_token_usage.cache_write_input_tokens` 会被 scanner 从普通 input 中拆出：
 

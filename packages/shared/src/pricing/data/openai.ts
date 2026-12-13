@@ -103,6 +103,22 @@ export const openai: Record<string, ProductPricing> = {
         ],
       },
 
+      'gpt-6.3-astra': {
+        exact_model_only: true,
+        currency: 'USD',
+        source_url: 'https://developers.openai.com/api/docs/models/gpt-6.3-astra',
+        checked_at: '2026-12-13',
+        effective_from: '2026-12-11',
+        notes: 'Fast mode costs 2x Standard. Ultrafast is unsupported. Above 272K input tokens the entire request uses long-context rates. Cache writes assume 30m retention.',
+        input_per_million: 8,
+        cached_input_per_million: 0.4,
+        cache_write_per_million: 10,
+        output_per_million: 40,
+        tiers: [
+          { threshold: 272_000, input_per_million: 8, cached_input_per_million: 0.4, cache_write_per_million: 10, output_per_million: 40 },
+          { input_per_million: 16, cached_input_per_million: 0.8, cache_write_per_million: 20, output_per_million: 60 },
+        ],
+      },
       'gpt-6.2-astra': {
         codex_ultrafast: gpt62Ultrafast,
         exact_model_only: true,
