@@ -81,6 +81,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build Worker and Dashboard assets with the existing build
         run: pnpm turbo build --filter @aiusage/worker
+        env:
+          # Umami analytics for token.overme.cn only. The dashboard build
+          # injects the tracker when these are set; other builds ship none.
+          VITE_UMAMI_SCRIPT_URL: https://stats.overme.cn/script.js
+          VITE_UMAMI_WEBSITE_ID: 29afe2cc-2305-4c0b-8792-de4fb30e39f6
+          VITE_UMAMI_DOMAINS: token.overme.cn
       - name: Install browser smoke tooling before touching production
         run: |
           npm install --prefix "$RUNNER_TEMP/release-smoke" --no-save --ignore-scripts playwright@1.58.2
